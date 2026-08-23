@@ -230,6 +230,32 @@ class CredentialPoolUiStateTests(unittest.TestCase):
         payload = json.loads(requests[0].data.decode("utf-8"))
         self.assertEqual(payload["fields"][proxy.FIELD_ALIASES["status"][0]], proxy.CLAUDE_IN_USE_STATUS)
 
+    def test_forward_replaces_cli_user_agent_with_cloudflare_compatible_agent(self) -> None:
+        active = credential("r1", "A")
+        captured = []
+
+        class Response:
+            status = 200
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, traceback):
+                return None
+
+            def read(self, *_args):
+                return b"{}"
+
+        original_urlopen = proxy.urlopen
+        proxy.urlopen = lambda request, timeout: captured.append(request) or Response()
+        try:
+            proxy.forward(active, "/v1/chat/completions", b'{"model":"test"}', {"User-Agent": "Python-urllib/3"})
+        finally:
+            proxy.urlopen = original_urlopen
+
+        self.assertEqual(captured[0].get_header("User-agent"), proxy.UPSTREAM_USER_AGENT)
+
 
 if __name__ == "__main__":
     unittest.main()

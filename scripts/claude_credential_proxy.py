@@ -969,9 +969,10 @@ def forward(
                 body = json.dumps(request_json, ensure_ascii=False, separators=(",", ":")).encode()
         except (UnicodeDecodeError, json.JSONDecodeError):
             pass
-    outbound = {key: value for key, value in headers.items() if key.lower() not in {"host", "content-length", "x-api-key", "authorization", "connection"}}
-    if "user-agent" not in {key.lower() for key in outbound}:
-        outbound["User-Agent"] = UPSTREAM_USER_AGENT
+    outbound = {key: value for key, value in headers.items() if key.lower() not in {"host", "content-length", "x-api-key", "authorization", "connection", "user-agent"}}
+    # OpenCode's gateway validates the user agent through Cloudflare.  Always
+    # use the known browser-shaped value instead of forwarding a CLI/urllib UA.
+    outbound["User-Agent"] = UPSTREAM_USER_AGENT
     # 鉴权方案默认按模型名决定（Claude→x-api-key，其余→Bearer）；显式 auth_scheme
     # 优先（探活学习到对侧方案或 401/403 重试时使用），见 _auth_override
     _apply_auth(outbound, credential, auth_scheme or _auth_scheme(credential.model, credential.base_url))

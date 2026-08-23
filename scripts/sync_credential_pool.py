@@ -28,6 +28,19 @@ from pathlib import Path
 HEALTH_CHECK_TIMEOUT = 15
 # 部分 Provider 首字节延迟较高，需要更长的健康检查超时。
 _PROVIDER_TIMEOUT_OVERRIDE = {"MINIMAX": 25, "XIAOMI": 25}
+# OpenCode's Zen gateway is protected by Cloudflare and rejects urllib's
+# default user agent.  Keep the health probe aligned with the local proxy.
+UPSTREAM_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+_BALANCE_ERROR_WORDS = (
+    "quota", "balance", "billing", "insufficient", "credit", "额度", "余额", "欠费",
+)
+_INVALID_CREDENTIAL_WORDS = (
+    "invalid api key", "invalid key", "invalid token", "authentication", "unauthorized",
+    "api key is invalid", "密钥无效", "凭证无效",
+)
 
 def request_with_retry(req, timeout=HEALTH_CHECK_TIMEOUT, max_retries=2):
     for i in range(max_retries):
@@ -206,7 +219,8 @@ def health_status(is_valid, status, error=None):
     if is_valid:
         return S_A
     detail = f"{status or ''} {error or ''}"
-    if status == S_R or "限流" in detail or "额度" in detail:
+    detail_lower = detail.lower()
+    if status == S_R or "限流" in detail or any(word in detail_lower for word in _BALANCE_ERROR_WORDS):
         return S_R
     if status == S_I or "401" in detail or "403" in detail or "无效" in detail:
         return S_I
@@ -279,16 +293,22 @@ def endpoint_candidates(base_url, provider=None):
     Anthropic family (ANTHROPIC/LONGCAT，或 URL 含 ``/messages``/``/anthropic``)；
     对其它 Provider 探测 ``/messages`` 只会得到误导性的 404/405。
     """
+    raw_base = str(base_url or "").strip().rstrip("/").lower()
     base = _strip_endpoint_suffix(base_url)
     base_l = base.lower()
     provider_l = str(provider or "").strip().lower()
     is_anthropic_family = (
         provider_l in ("anthropic", "longcat")
+        or provider_l == "siliconflow"
+        or raw_base.endswith("/messages")
         or "/messages" in base_l
         or "/anthropic" in base_l
     )
-    candidates = [f"{base}/chat/completions"]
-    if is_anthropic_family:
+    # An explicitly configured /messages route is an Anthropic-compatible
+    # credential identity.  Probe it directly instead of first sending an
+    # OpenAI body to a known incompatible path.
+    candidates = [f"{base}/messages"] if raw_base.endswith("/messages") else [f"{base}/chat/completions"]
+    if is_anthropic_family and f"{base}/messages" not in candidates:
         candidates.append(f"{base}/messages")
     # MiniMax and similar providers use /anthropic path which 404s on both
     # /chat/completions and /messages; add /v1/chat/completions as fallback
@@ -331,6 +351,8 @@ def detect_provider(base_url):
         ("api.minimaxi.com", "MINIMAX"),
         ("api.minimax.chat", "MINIMAX"),
         ("xiaomimimo.com", "XIAOMI"),
+        ("opencode.ai", "OPEN CODE"),
+        ("api.siliconflow.cn", "SILICONFLOW"),
     )
     for marker, provider in mapping:
         if marker in host:
@@ -375,6 +397,26 @@ def try_url_variants(base_url):
     return variants
 
 
+def _http_402_status(body):
+    """Classify payment-required responses without treating a key as invalid.
+
+    Providers use 402 both for exhausted balance and for miscellaneous account
+    restrictions.  Only an explicit balance/quota signal is rate limiting;
+    explicit credential wording remains invalid, and everything else is an
+    unavailable account condition that should not poison the credential.
+    """
+    try:
+        detail = body.decode("utf-8", errors="replace")
+    except AttributeError:
+        detail = str(body or "")
+    detail_lower = detail.lower()
+    if any(word in detail_lower for word in _BALANCE_ERROR_WORDS):
+        return S_R, "HTTP 402: account balance or quota is insufficient"
+    if any(word in detail_lower for word in _INVALID_CREDENTIAL_WORDS):
+        return S_I, "HTTP 402: credential rejected"
+    return S_U, "HTTP 402: payment or account restriction"
+
+
 def model_limits(model_name):
     """Return model_config for models with known context length issues."""
     name = str(model_name or "").strip().lower()
@@ -386,7 +428,17 @@ def model_limits(model_name):
 def tk(p, ak, bu, m):
     if not ak or not bu:
         return False, S_I, "缺少必填", ""
-    candidates = [endpoint for variant in try_url_variants(bu) for endpoint in endpoint_candidates(variant, p)]
+    # Preserve an explicitly configured endpoint for the first probe.  In
+    # particular, ``.../v1/messages`` must retain its Anthropic route before
+    # the base-only variants are considered.
+    configured = str(bu or "").strip().rstrip("/")
+    variants = [configured] if configured.lower().endswith(("/chat/completions", "/messages")) else []
+    variants.extend(try_url_variants(bu))
+    candidates = []
+    for variant in variants:
+        for endpoint in endpoint_candidates(variant, p):
+            if endpoint not in candidates:
+                candidates.append(endpoint)
     last_error = None
     # root_cause 仅在首次真实失败时写入；404/405 视为端点不存在，不覆盖它，
     # 避免后置的 404 抹掉更早的超时等首因。
@@ -400,14 +452,22 @@ def tk(p, ak, bu, m):
         anthropic = endpoint.endswith("/messages")
         model = m or ("claude-sonnet-4-20250514" if anthropic else "deepseek-v4-flash")
         if anthropic:
-            headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
+            headers = {
+                "Content-Type": "application/json",
+                "anthropic-version": "2023-06-01",
+                "User-Agent": UPSTREAM_USER_AGENT,
+            }
             if "longcat" in endpoint.lower():
                 headers["Authorization"] = f"Bearer {ak}"
             else:
                 headers["x-api-key"] = ak
             payload = {"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]}
         else:
-            headers = {"Content-Type": "application/json", "Authorization": f"Bearer {ak}"}
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {ak}",
+                "User-Agent": UPSTREAM_USER_AGENT,
+            }
             payload = {"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "ok"}]}
         request = urllib.request.Request(endpoint, data=json.dumps(payload).encode(), headers=headers)
         try:
@@ -441,6 +501,9 @@ def tk(p, ak, bu, m):
             last_status = S_U
             continue
         except urllib.error.HTTPError as exc:
+            if exc.code == 402:
+                status, error = _http_402_status(exc.read())
+                return False, status, error, endpoint.rstrip("/")
             if exc.code == 429:
                 return False, S_R, "额度已用完", endpoint.rstrip("/")
             if exc.code in (401, 403):
