@@ -911,6 +911,18 @@ def update_runtime_main_model(record):
             "base_url": base_url,
             "api_key": api_key,
         }
+        # OpenCode Zen is protected by a WAF which rejects the OpenAI SDK's
+        # default identifying header.  Persist the compatible UA in Hermes's
+        # runtime config so every request client (including retries) uses it.
+        if "opencode.ai" in base_url.lower():
+            model["default_headers"] = {"User-Agent": UPSTREAM_USER_AGENT}
+        elif isinstance((config.get("model") or {}).get("default_headers"), dict):
+            # Do not leave an OpenCode-specific header attached after a switch.
+            existing_headers = dict((config.get("model") or {}).get("default_headers") or {})
+            if existing_headers.get("User-Agent") == UPSTREAM_USER_AGENT:
+                existing_headers.pop("User-Agent", None)
+            if existing_headers:
+                model["default_headers"] = existing_headers
 
         limits = model_limits(model_name)
         if limits:
@@ -1391,15 +1403,54 @@ def mark_runtime_failure(failure_kind):
         print(f"Marked runtime failure for {m['label'] or m['model']}: {failure_kind}")
 
 
+def mark_runtime_active():
+    """Show the exact credential currently used by Hermes in Feishu.
+
+    The API key is used only to disambiguate duplicate model/URL rows and is
+    never logged.  Ambiguous or missing identities fail closed.
+    """
+    model = str(os.environ.get("HERMES_RUNTIME_MODEL", "") or "").strip().lower()
+    base_url = normalise_base_url(os.environ.get("HERMES_RUNTIME_BASE_URL", ""))
+    api_key = str(os.environ.get("HERMES_RUNTIME_API_KEY", "") or "").strip()
+    if not model or not base_url or not api_key:
+        raise ValueError("runtime active identity is missing model, base_url, or api_key")
+    token = gt()
+    matches = []
+    for raw in gr(token):
+        record = _normalise_record(raw)
+        if not record:
+            continue
+        if (
+            record["model"].strip().lower() == model
+            and normalise_base_url(record["base_url"]) == base_url
+            and record["api_key"] == api_key
+        ):
+            matches.append(record)
+    if len(matches) != 1:
+        raise ValueError(f"runtime active identity matched {len(matches)} Feishu records")
+    record = matches[0]
+    current_status = ""
+    for raw in gr(token):
+        if raw.get("record_id") == record["record_id"]:
+            current_status = str((raw.get("fields") or {}).get("状态", "") or "")
+            break
+    us(token, record["record_id"], status_add(current_status, get_agent_name()), note="Hermes runtime active")
+    print(f"Marked runtime active for {record['label'] or record['model']}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="同步飞书凭证池到 Hermes")
     parser.add_argument("--skip-health-rotate", action="store_true", help="跳过健康检查，直接同步")
     parser.add_argument("--mark-runtime-failure", metavar="KIND", help="mark the exact runtime route as failed")
+    parser.add_argument("--mark-runtime-active", action="store_true", help="mark the exact runtime route as active")
     args = parser.parse_args()
 
     try:
         if args.mark_runtime_failure:
             mark_runtime_failure(args.mark_runtime_failure)
+            return 0
+        if args.mark_runtime_active:
+            mark_runtime_active()
             return 0
         sync(args.skip_health_rotate)
     except KeyboardInterrupt:
