@@ -1,14 +1,48 @@
 #!/usr/bin/env python3
-"""凭证池同步脚本 v7.3.0 — 含连通性验证 + 状态回写 + 429自动切换 + 飞书状态管理优化 + Provider 反推修复"""
+"""凭证池同步脚本 v7.24.0 — 含连通性验证、状态回写和安全配置加载。"""
 import argparse, json, os, sys, urllib.request, urllib.error, time, subprocess, re, msvcrt
 import random
 import uuid
+
+# The gateway injects this directory through PYTHONPATH, but scheduled and
+# manual invocations do not. Keep the standalone credential-pool entry point
+# runnable in both cases.
+_hermes_site_packages = os.path.join(
+    os.environ.get("APPDATA", ""), "uv", "tools", "hermes-agent", "Lib", "site-packages"
+)
+if os.path.isdir(_hermes_site_packages) and _hermes_site_packages not in sys.path:
+    sys.path.insert(0, _hermes_site_packages)
+
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError):
+        pass
+
 import yaml
 from urllib.parse import urlparse
 from contextlib import contextmanager
 from pathlib import Path
 
-def request_with_retry(req, timeout=8, max_retries=2):
+# 健康检查默认超时（秒）。原硬编码 8s 在跨境/高延迟 Provider 上易误判超时。
+HEALTH_CHECK_TIMEOUT = 15
+# 部分 Provider 首字节延迟较高，需要更长的健康检查超时。
+_PROVIDER_TIMEOUT_OVERRIDE = {"MINIMAX": 25, "XIAOMI": 25}
+# OpenCode's Zen gateway is protected by Cloudflare and rejects urllib's
+# default user agent.  Keep the health probe aligned with the local proxy.
+UPSTREAM_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+_BALANCE_ERROR_WORDS = (
+    "quota", "balance", "billing", "insufficient", "credit", "额度", "余额", "欠费",
+)
+_INVALID_CREDENTIAL_WORDS = (
+    "invalid api key", "invalid key", "invalid token", "authentication", "unauthorized",
+    "api key is invalid", "密钥无效", "凭证无效",
+)
+
+def request_with_retry(req, timeout=HEALTH_CHECK_TIMEOUT, max_retries=2):
     for i in range(max_retries):
         try:
             resp = urllib.request.urlopen(req, timeout=timeout)
@@ -23,8 +57,26 @@ def request_with_retry(req, timeout=8, max_retries=2):
                 raise
             time.sleep(2 ** i * (0.5 + random.random() * 0.5))
 
-BASE_TOKEN = "YedtbFYKZatu2QsGti9ch7xbnGc"
-TABLE_ID = "tblOSK9HexYVOHBW"
+
+def _health_request(request, timeout, max_retries=2):
+    """轻量重试的健康探测请求。
+
+    仅对连接级异常（URLError/超时）退避重试；HTTP 状态码原样抛出，交由
+    ``tk()`` 的分支判定，避免把端点不存在的 404 与网络抖动混淆。
+    成功时返回 (code, body)。
+    """
+    for i in range(max_retries):
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return response.getcode(), response.read()
+        except urllib.error.HTTPError:
+            # HTTP 状态码原样抛出，由 tk() 分支判定，不在此重试。
+            raise
+        except (urllib.error.URLError, OSError):
+            if i == max_retries - 1:
+                raise
+            time.sleep(2 ** i * (0.5 + random.random() * 0.5))
+
 def get_hermes_home():
     """Return the single Hermes data directory used by both scripts."""
     return Path.home() / "AppData" / "Local" / "hermes"
@@ -63,6 +115,44 @@ def load_feishu_credentials():
         "or configure secrets.feishu.app_id and secrets.feishu.app_secret in Hermes config.yaml."
     )
 
+
+def load_bitable_ids():
+    """Load the Feishu Bitable app token and table ID without embedding them in source.
+
+    Environment variables take precedence.  Hermes config supports the same
+    values under ``credential_pool_sync`` or any existing Feishu mapping so
+    scheduled jobs work without inheriting an interactive shell environment.
+    """
+    app_token = os.environ.get("FEISHU_BITABLE_APP_TOKEN", "").strip()
+    table_id = os.environ.get("FEISHU_BITABLE_TABLE_ID", "").strip()
+    try:
+        config = yaml.safe_load(get_runtime_config_path().read_text(encoding="utf-8")) or {}
+        feishu_mappings = [
+            config.get("credential_pool_sync"),
+            config.get("feishu"),
+            (config.get("secrets") or {}).get("feishu") if isinstance(config.get("secrets"), dict) else None,
+            (config.get("channels") or {}).get("feishu") if isinstance(config.get("channels"), dict) else None,
+            ((config.get("platforms") or {}).get("feishu") or {}).get("extra") if isinstance(config.get("platforms"), dict) else None,
+        ]
+        for mapping in feishu_mappings:
+            if not isinstance(mapping, dict):
+                continue
+            app_token = app_token or str(
+                mapping.get("bitable_app_token") or mapping.get("app_token") or mapping.get("base_token") or ""
+            ).strip()
+            table_id = table_id or str(
+                mapping.get("bitable_table_id") or mapping.get("table_id") or ""
+            ).strip()
+    except (OSError, UnicodeError, yaml.YAMLError):
+        pass
+    if not app_token or not table_id:
+        raise RuntimeError(
+            "Feishu Bitable location is not configured. Set FEISHU_BITABLE_APP_TOKEN and "
+            "FEISHU_BITABLE_TABLE_ID, or configure credential_pool_sync.bitable_app_token "
+            "and credential_pool_sync.bitable_table_id in Hermes config.yaml."
+        )
+    return app_token, table_id
+
 S_U = "⚠️ 不可用"
 S_A = "✅ 正常"
 S_I = "❌ 无效"
@@ -71,6 +161,23 @@ S_C = "🔄 检查中"
 
 # A health-checked rebuild may replace the existing pool only when it retains
 # at least this fraction, unless unavailable results are not the majority.
+STANDARD_PROVIDERS = frozenset({'openai', 'anthropic', 'deepseek', 'moonshot', 'dashscope', 'z.ai'})
+HERMES_CUSTOM_PROVIDER = "custom"
+
+def _hermes_pool_key(provider):
+    pk = str(provider or "").strip().lower().replace(" ", "-")
+    if pk == HERMES_CUSTOM_PROVIDER:
+        return HERMES_CUSTOM_PROVIDER
+    if pk not in STANDARD_PROVIDERS:
+        pk = f"custom:{pk}"
+    return pk
+
+def _strip_version_suffix(url):
+    u = url.rstrip("/")
+    if u.endswith("/v1") or u.endswith("/v3"):
+        return u[:-3].rstrip("/")
+    return u
+
 MIN_POOL_RETENTION_RATIO = 0.5
 
 def get_agent_name():
@@ -90,7 +197,7 @@ def get_agent_name():
 
     hostname = socket.gethostname()
     mapping = {"上款电脑": "周公瑾", "87": "周公瑾", "200": "甘宁", "50": "郭奉孝"}
-    return mapping.get(hostname, f"unknown-{hostname}")
+    return mapping.get(hostname, f"Hermes({hostname})")
 
 def agents(s):
     """从状态字符串提取 agent 名单。"""
@@ -112,38 +219,30 @@ def health_status(is_valid, status, error=None):
     if is_valid:
         return S_A
     detail = f"{status or ''} {error or ''}"
-    if status == S_R or "限流" in detail or "额度" in detail:
+    detail_lower = detail.lower()
+    if status == S_R or "限流" in detail or any(word in detail_lower for word in _BALANCE_ERROR_WORDS):
         return S_R
     if status == S_I or "401" in detail or "403" in detail or "无效" in detail:
         return S_I
     return S_U
 
-def _usage_names(note):
-    match = re.search(r"🔄\s+(.+?)使用中", str(note or ""))
-    return match.group(1).split("+") if match else []
 
-def usage_remove(note, name):
-    names = [agent for agent in _usage_names(note) if agent != name]
-    # 移除现有的使用信息标记
-    detail = re.sub(r"\s*\|\s*🔄\s+.+?使用中", "", str(note or "")).strip(" |")
-    # 重新构建备注，移除空字符串
-    parts = [p.strip() for p in detail.split("|") if p.strip()]
-    if names:
-        return f"{' | '.join(parts)} | 🔄 {'+'.join(names)}使用中"
-    else:
-        return " | ".join(parts) if parts else ""
+def reconcile_agent_status(current_status, agent_name, is_current, is_valid, probe_status, error=None):
+    """Apply a health result while preserving ownership by other Agents.
 
-def usage_add(note, name):
-    names = [agent for agent in _usage_names(note) if agent != name] + [name]
-    # 移除现有的使用信息标记
-    detail = re.sub(r"\s*\|\s*🔄\s+.+?使用中", "", str(note or "")).strip(" |")
-    # 重新构建备注，移除空字符串
-    parts = [p.strip() for p in detail.split("|") if p.strip()]
-    marker = f"🔄 {'+'.join(dict.fromkeys(names))}使用中"
-    if parts:
-        return f"{' | '.join(parts)} | {marker}"
+    - Valid + this Agent is on the active credential → add the Agent marker.
+    - Valid + this Agent is not on the active credential → strip the Agent marker.
+    - Invalid → strip the Agent marker; if no Agent remains, fall back to the
+      bare health status so the user can still see 限流/不可用/无效。
+    """
+    base_status = health_status(is_valid, probe_status, error)
+    if is_valid and is_current:
+        merged = status_add(current_status, agent_name)
     else:
-        return marker
+        merged = status_remove(current_status, agent_name)
+        if not agents(merged):
+            merged = base_status
+    return merged
 
 def gt():
     app_id, app_secret = load_feishu_credentials()
@@ -155,9 +254,10 @@ def gt():
     return result["tenant_access_token"]
 
 def gr(t):
+    base_token, table_id = load_bitable_ids()
     h = {"Authorization": f"Bearer {t}"}; a, pt = [], ""
     while True:
-        u = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{BASE_TOKEN}/tables/{TABLE_ID}/records?page_size=100" + (f"&page_token={pt}" if pt else "")
+        u = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{base_token}/tables/{table_id}/records?page_size=100" + (f"&page_token={pt}" if pt else "")
         r = request_with_retry(urllib.request.Request(u, headers=h), timeout=15)
         a.extend(r["data"]["items"]); pt = r["data"].get("page_token", "")
         if not r["data"].get("has_more"): break
@@ -166,6 +266,7 @@ def gr(t):
 _UNSET = object()
 
 def us(t, rid, s=None, note=None, provider=None, base_url=None):
+    base_token, table_id = load_bitable_ids()
     h = {"Authorization": f"Bearer {t}", "Content-Type": "application/json"}
     f = {}
     if s is not None:
@@ -179,28 +280,49 @@ def us(t, rid, s=None, note=None, provider=None, base_url=None):
         f["Base URL"] = base_url
     if not f:
         return
-    request_with_retry(urllib.request.Request(f"https://open.feishu.cn/open-apis/bitable/v1/apps/{BASE_TOKEN}/tables/{TABLE_ID}/records/{rid}", data=json.dumps({"fields": f}).encode(), headers=h, method="PUT"), timeout=10)
+    request_with_retry(urllib.request.Request(f"https://open.feishu.cn/open-apis/bitable/v1/apps/{base_token}/tables/{table_id}/records/{rid}", data=json.dumps({"fields": f}).encode(), headers=h, method="PUT"), timeout=10)
 
-def endpoint_candidates(base_url):
-    base = str(base_url or "").strip().rstrip("/")
-    suffixes = (
-        "/v1/chat/completions", "/v3/chat/completions", "/chat/completions",
-        "/v1/messages", "/v3/messages", "/messages",
+def endpoint_candidates(base_url, provider=None):
+    """Return protocol paths for exactly one configured credential route.
+
+    A credential's Plan route is part of its identity.  Do not strip a
+    ``/v1`` or ``/v3`` suffix and then probe another Plan/version: doing so
+    can use Coding-Plan's response to classify Agent-Plan (or vice versa).
+
+    The ``/messages`` (Anthropic) candidate is only generated for the
+    Anthropic family (ANTHROPIC/LONGCAT，或 URL 含 ``/messages``/``/anthropic``)；
+    对其它 Provider 探测 ``/messages`` 只会得到误导性的 404/405。
+    """
+    raw_base = str(base_url or "").strip().rstrip("/").lower()
+    base = _strip_endpoint_suffix(base_url)
+    base_l = base.lower()
+    provider_l = str(provider or "").strip().lower()
+    is_anthropic_family = (
+        provider_l in ("anthropic", "longcat")
+        or provider_l == "siliconflow"
+        or raw_base.endswith("/messages")
+        or "/messages" in base_l
+        or "/anthropic" in base_l
     )
-    base = _strip_endpoint_suffix(base)
-    for version in ("/v1", "/v3"):
-        if base.lower().endswith(version):
-            base = base[:-len(version)].rstrip("/")
-            break
-    return [f"{base}{suffix}" for suffix in suffixes]
+    # An explicitly configured /messages route is an Anthropic-compatible
+    # credential identity.  Probe it directly instead of first sending an
+    # OpenAI body to a known incompatible path.
+    candidates = [f"{base}/messages"] if raw_base.endswith("/messages") else [f"{base}/chat/completions"]
+    if is_anthropic_family and f"{base}/messages" not in candidates:
+        candidates.append(f"{base}/messages")
+    # MiniMax and similar providers use /anthropic path which 404s on both
+    # /chat/completions and /messages; add /v1/chat/completions as fallback
+    if base_l.endswith("/anthropic"):
+        root = base[:-len("/anthropic")].rstrip("/")
+        candidates.append(f"{root}/v1/chat/completions")
+    elif not re.search(r"/v\d+$", base_l):
+        candidates.append(f"{base}/v1/chat/completions")
+    return candidates
 
 
 def _strip_endpoint_suffix(value):
     value = str(value or "").strip().rstrip("/")
-    for suffix in (
-        "/v1/chat/completions", "/v3/chat/completions", "/chat/completions",
-        "/v1/messages", "/v3/messages", "/messages",
-    ):
+    for suffix in ("/chat/completions", "/messages"):
         if value.lower().endswith(suffix):
             return value[:-len(suffix)].rstrip("/")
     return value
@@ -209,7 +331,7 @@ def _strip_endpoint_suffix(value):
 def endpoint_base_url(endpoint):
     """Convert a probed endpoint back to the base URL stored by Hermes."""
     value = str(endpoint or "").rstrip("/")
-    for suffix in ("/v1/chat/completions", "/v3/chat/completions", "/chat/completions", "/v1/messages", "/v3/messages", "/messages"):
+    for suffix in ("/chat/completions", "/messages"):
         if value.lower().endswith(suffix):
             return value[:-len(suffix)].rstrip("/")
     return value
@@ -226,6 +348,11 @@ def detect_provider(base_url):
         ("api.deepseek.com", "DEEPSEEK"),
         ("api.moonshot.cn", "MOONSHOT"),
         ("dashscope.aliyuncs.com", "DASHSCOPE"),
+        ("api.minimaxi.com", "MINIMAX"),
+        ("api.minimax.chat", "MINIMAX"),
+        ("xiaomimimo.com", "XIAOMI"),
+        ("opencode.ai", "OPEN CODE"),
+        ("api.siliconflow.cn", "SILICONFLOW"),
     )
     for marker, provider in mapping:
         if marker in host:
@@ -233,30 +360,61 @@ def detect_provider(base_url):
     return None
 
 
+def _health_timeout(base_url, provider=None):
+    """返回指定 Provider/base_url 的健康检查超时（秒）。
+
+    MINIMAX/XIAOMI 首字节延迟较高，使用更长的超时；其余走默认
+    ``HEALTH_CHECK_TIMEOUT``。当 provider 字段缺失或为 custom 时，回退到
+    基于 host 的推断，保证探测窗口与目标 Provider 匹配。
+    """
+    provider_l = str(provider or "").strip().upper()
+    if provider_l in _PROVIDER_TIMEOUT_OVERRIDE:
+        return _PROVIDER_TIMEOUT_OVERRIDE[provider_l]
+    host = (urlparse(str(base_url or "")).hostname or "").lower()
+    if "minimax" in host or "xiaomi" in host:
+        return _PROVIDER_TIMEOUT_OVERRIDE["MINIMAX"]
+    return HEALTH_CHECK_TIMEOUT
+
+
 def try_url_variants(base_url):
-    """Return base URL variants used for endpoint discovery and self-healing."""
+    """Keep health checks on the exact route stored in Feishu.
+
+    Endpoint healing is intentionally not performed during health checks:
+    changing ``api/plan`` into ``api/coding`` makes status attribution
+    unreliable.  Route corrections must be made explicitly in Feishu.
+
+    When the stored base has no explicit version segment (``/v1``, ``/v3``,
+    ...), also probe a ``/v1``-prefixed variant: many providers only serve
+    their API under a versioned path.
+    """
     base = _strip_endpoint_suffix(base_url)
     if not base:
         return []
-    # Records may contain a base URL or a complete endpoint. Probe both common
-    # API generations and both schemes for provider-neutral self-healing.
-    parsed = urlparse(base if "://" in base else f"https://{base}")
-    root = parsed._replace(path=parsed.path.rstrip("/"))
-    path = root.path
-    if path.lower().endswith(("/v1", "/v3")):
-        root = root._replace(path=path[:-3].rstrip("/"))
-    path_variants = [root._replace(path=f"{root.path.rstrip('/')}{version}").geturl().rstrip("/") for version in ("", "/v1", "/v3")]
-    schemes = ("https", "http")
-    variants = [urlparse(candidate)._replace(scheme=scheme).geturl().rstrip("/")
-                for candidate in path_variants for scheme in schemes]
+    variants = [base]
+    # 匹配任意版本段（/v1、/v3、/v2/...），不只限定 1 和 3
+    if not re.search(r"/v\d+(?:/|$)", base.lower()):
+        variants.append(f"{base}/v1")
+    return variants
 
-    if "ark.cn-beijing.volces.com" in (parsed.hostname or "").lower():
-        variants.extend(
-            f"{scheme}://{parsed.netloc}{suffix}"
-            for scheme in schemes
-            for suffix in ("/api/plan/v3", "/api/coding/v3", "/api/plan/v1", "/api/v3")
-        )
-    return list(dict.fromkeys(variants))
+
+def _http_402_status(body):
+    """Classify payment-required responses without treating a key as invalid.
+
+    Providers use 402 both for exhausted balance and for miscellaneous account
+    restrictions.  Only an explicit balance/quota signal is rate limiting;
+    explicit credential wording remains invalid, and everything else is an
+    unavailable account condition that should not poison the credential.
+    """
+    try:
+        detail = body.decode("utf-8", errors="replace")
+    except AttributeError:
+        detail = str(body or "")
+    detail_lower = detail.lower()
+    if any(word in detail_lower for word in _BALANCE_ERROR_WORDS):
+        return S_R, "HTTP 402: account balance or quota is insufficient"
+    if any(word in detail_lower for word in _INVALID_CREDENTIAL_WORDS):
+        return S_I, "HTTP 402: credential rejected"
+    return S_U, "HTTP 402: payment or account restriction"
 
 
 def model_limits(model_name):
@@ -270,50 +428,148 @@ def model_limits(model_name):
 def tk(p, ak, bu, m):
     if not ak or not bu:
         return False, S_I, "缺少必填", ""
-    candidates = [endpoint for variant in try_url_variants(bu) for endpoint in endpoint_candidates(variant)]
+    # Preserve an explicitly configured endpoint for the first probe.  In
+    # particular, ``.../v1/messages`` must retain its Anthropic route before
+    # the base-only variants are considered.
+    configured = str(bu or "").strip().rstrip("/")
+    variants = [configured] if configured.lower().endswith(("/chat/completions", "/messages")) else []
+    variants.extend(try_url_variants(bu))
+    candidates = []
+    for variant in variants:
+        for endpoint in endpoint_candidates(variant, p):
+            if endpoint not in candidates:
+                candidates.append(endpoint)
+    # OpenCode Go mixes Anthropic and OpenAI-compatible models. Ox Alpha Free
+    # is OpenAI-compatible, so probe its documented chat endpoint before any
+    # Anthropic messages fallback.
+    provider_l = str(p or "").strip().lower()
+    model_l = str(m or "").strip().lower()
+    is_opencode = provider_l in {"opencode", "open code"} or "opencode" in (urlparse(bu).hostname or "").lower()
+    if is_opencode and not model_l.startswith(("minimax-", "qwen")):
+        candidates.sort(key=lambda endpoint: endpoint.endswith("/messages"))
     last_error = None
+    # root_cause 仅在首次真实失败时写入；404/405 视为端点不存在，不覆盖它，
+    # 避免后置的 404 抹掉更早的超时等首因。
+    root_cause = None
+    # last_endpoint 记录真正失败的端点；端点缺失（404/405）不更新它，
+    # 以便返回端点缺失时回退到最后一个候选。
+    last_endpoint = None
+    last_status = S_U
+    timeout = _health_timeout(bu, p)
     for endpoint in candidates:
         anthropic = endpoint.endswith("/messages")
         model = m or ("claude-sonnet-4-20250514" if anthropic else "deepseek-v4-flash")
         if anthropic:
-            headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
+            headers = {
+                "Content-Type": "application/json",
+                "anthropic-version": "2023-06-01",
+                "User-Agent": UPSTREAM_USER_AGENT,
+            }
             if "longcat" in endpoint.lower():
                 headers["Authorization"] = f"Bearer {ak}"
             else:
                 headers["x-api-key"] = ak
             payload = {"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]}
         else:
-            headers = {"Content-Type": "application/json", "Authorization": f"Bearer {ak}"}
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {ak}",
+                "User-Agent": UPSTREAM_USER_AGENT,
+            }
             payload = {"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "ok"}]}
         request = urllib.request.Request(endpoint, data=json.dumps(payload).encode(), headers=headers)
         try:
-            with urllib.request.urlopen(request, timeout=8) as response:
-                code = response.getcode()
+            code, body = _health_request(request, timeout=timeout)
             if 200 <= code < 300:
+                # 某些 Provider（如 ARK）会在 200 响应体里返回账号级错误码
+                try:
+                    data = json.loads(body)
+                    err_code = None
+                    err_msg = ""
+                    if isinstance(data, dict):
+                        err = data.get("error")
+                        if isinstance(err, dict):
+                            err_code = err.get("code")
+                            err_msg = err.get("message", "")
+                        err_code = err_code or data.get("code")
+                        err_msg = err_msg or data.get("message", "")
+                    if err_code in ("SetLimitExceeded", "RateLimitExceeded", "LimitExceeded", "RateLimit"):
+                        return False, S_R, f"HTTP {code}: 账号级 {err_code}", endpoint.rstrip("/")
+                except Exception:
+                    pass
                 return True, S_A, None, endpoint.rstrip("/")
             if code == 429:
                 return False, S_R, "HTTP 429: rate limited", endpoint.rstrip("/")
             if code in (401, 403):
+                body_l = (body or b"").lower()
+                if code == 403 and b"error code: 1010" in body_l:
+                    return True, S_A, "HTTP 403: Cloudflare/WAF probe blocked", endpoint.rstrip("/")
                 return False, S_I, f"HTTP {code}: Key invalid", endpoint.rstrip("/")
-            last_error = f"HTTP {code}"
+            # 非 2xx 但未抛 HTTPError 的罕见情况，按服务暂不可用处理。
+            root_cause = root_cause or f"HTTP {code}"
+            last_endpoint = endpoint.rstrip("/")
+            last_error = root_cause
+            last_status = S_U
             continue
         except urllib.error.HTTPError as exc:
+            if exc.code == 402:
+                status, error = _http_402_status(exc.read())
+                return False, status, error, endpoint.rstrip("/")
             if exc.code == 429:
                 return False, S_R, "额度已用完", endpoint.rstrip("/")
             if exc.code in (401, 403):
+                try:
+                    body_l = (exc.read() or b"").lower()
+                except Exception:
+                    body_l = b""
+                if exc.code == 403 and b"error code: 1010" in body_l:
+                    return True, S_A, "HTTP 403: Cloudflare/WAF probe blocked", endpoint.rstrip("/")
+                # 非 Anthropic/longcat 的 /messages 端点返回 401/403 属于端点不匹配，
+                # 直接跳过并保留更早的错误信息（如 404 模型不存在）
+                if endpoint.endswith("/messages") and "anthropic" not in endpoint.lower() and "longcat" not in endpoint.lower():
+                    last_status = S_U
+                    continue
                 return False, S_I, "Key 无效", endpoint.rstrip("/")
-            if exc.code in (404, 405):
-                last_error = f"HTTP {exc.code}"
+            if exc.code == 404:
+                # A 404 means the endpoint path does not exist. Try the next
+                # candidate endpoint instead of immediately marking the
+                # credential as S_U. If all candidates 404, the final return
+                # at the end of the loop will report S_U with the last error.
+                # 端点不存在不覆盖已有 root_cause，也不更新 last_endpoint。
+                last_error = "HTTP 404"
+                last_status = S_U
+                continue
+            if exc.code == 405:
+                last_error = "HTTP 405"
+                last_status = S_U
                 continue
             if 400 <= exc.code < 500:
-                return False, S_U, f"HTTP {exc.code}", endpoint.rstrip("/")
-            return False, S_U, f"HTTP {exc.code}: 服务暂不可用", endpoint.rstrip("/")
-        except (urllib.error.URLError, OSError) as exc:
-            last_error = f"连接失败: {str(exc)[:80]}"
+                # 这些 4xx 可能是端点/版本不匹配（如命中 /v3 而服务端只提供
+                # /v1，或 plan 后缀错误），记录错误并继续尝试后续候选端点，
+                # 而不是立即把凭据标记为 S_U。
+                root_cause = root_cause or f"HTTP {exc.code}"
+                last_endpoint = endpoint.rstrip("/")
+                last_error = root_cause
+                last_status = S_U
+                continue
+            # 5xx：服务暂不可用，记录真正失败的端点与首因。
+            root_cause = root_cause or f"HTTP {exc.code}"
+            last_endpoint = endpoint.rstrip("/")
+            last_error = f"HTTP {exc.code}: 服务暂不可用"
+            last_status = S_U
             continue
+        except (urllib.error.URLError, OSError) as exc:
+            # 超时/连接失败说明已触达 Provider 主机，继续试 /messages 等
+            # 其它候选只会得到误导性 404，直接终止遍历。
+            root_cause = root_cause or f"连接失败: {str(exc)[:80]}"
+            last_endpoint = endpoint.rstrip("/")
+            last_error = root_cause
+            last_status = S_U
+            break
         except Exception as exc:
             return False, S_U, f"异常: {str(exc)[:80]}", endpoint.rstrip("/")
-    return False, S_U, last_error or "无可用端点", candidates[-1].rstrip("/")
+    final_endpoint = last_endpoint or (candidates[-1].rstrip("/") if candidates else "")
+    return False, last_status, root_cause or last_error or "无可用端点", final_endpoint
 
 
 @contextmanager
@@ -369,7 +625,7 @@ def _parse_fallback_list(output):
     return entries
 
 def cleanup_fallback_chain(records, health_results=None):
-    """Remove fallback providers whose base_url no longer exists in Feishu records."""
+    """Remove fallback providers missing from Feishu or failing health checks."""
     print(f"\n{'='*50}\n🧹 清理 fallback chain\n{'='*50}")
     feishu_base_urls = set()
     for r in records:
@@ -396,7 +652,28 @@ def cleanup_fallback_chain(records, health_results=None):
         print("  无 fallback 配置")
         return
 
-    stale = [e for e in entries if e["base_url"] and e["base_url"] not in feishu_base_urls]
+    failed_health = set()
+    if health_results is not None:
+        for identity, result in health_results.items():
+            if not result or result[0]:
+                continue
+            if not isinstance(identity, tuple) or len(identity) < 3:
+                continue
+            _, base_url, model = identity[:3]
+            failed_health.add(
+                (
+                    str(base_url or "").strip().lower().rstrip("/"),
+                    str(model or "").strip(),
+                )
+            )
+
+    stale = [
+        e for e in entries
+        if e["base_url"] and (
+            e["base_url"] not in feishu_base_urls
+            or (e["base_url"], e["model"]) in failed_health
+        )
+    ]
     if not stale:
         print("  fallback chain 与飞书记录一致")
         return
@@ -454,10 +731,10 @@ def sync_fallback_providers(raw_records, health_results=None, healed_urls=None):
             config = yaml.safe_load(handle) or {}
         current_model = config.get("model") or {}
         if isinstance(current_model, dict):
-            current_main_model = (
-                str(current_model.get("api_key", "") or "").strip(),
-                str(current_model.get("base_url", "") or "").strip().lower().rstrip("/"),
-                str(current_model.get("default", "") or "").strip(),
+            current_main_model = identity(
+                current_model.get("api_key", ""),
+                current_model.get("base_url", ""),
+                current_model.get("default", ""),
             )
     except Exception:
         pass
@@ -469,7 +746,7 @@ def sync_fallback_providers(raw_records, health_results=None, healed_urls=None):
         model = rec.get("model", "")
         base_url = rec.get("base_url", "")
         api_key = rec.get("api_key", "")
-        original_identity = (api_key, base_url, model)
+        original_identity = identity(api_key, base_url, model)
         if original_identity in healed_urls:
             base_url = healed_urls[original_identity]
         
@@ -482,21 +759,20 @@ def sync_fallback_providers(raw_records, health_results=None, healed_urls=None):
         if name_lower in _INVALID_MODELS:
             continue
         
-        # 跳过健康检查确认无效的模型；限流模型仍保留在 fallback 链中
-        identity = (api_key, base_url, model)
+        # 跳过健康检查确认无效或限流的模型
+        identity_key = identity(api_key, base_url, model)
         if health_results is not None:
-            result = health_results.get(identity)
+            result = health_results.get(identity_key)
             if result and not result[0]:
                 status = result[1]
-                error_text = str(result[2] or "").lower()
-                if status == S_I or (
-                    status == S_R
-                    and ("quota" in error_text or "exhausted" in error_text)
-                ):
+                # Do not put a route with a confirmed model/access 404 into
+                # fallback.  It cannot recover through a retry and must not
+                # be mislabeled as an invalid key.
+                if status == S_I or status == S_R or "HTTP 404" in str(result[2] or ""):
                     continue
             
         # 跳过当前主模型（避免重复）
-        if current_main_model and identity == current_main_model:
+        if current_main_model and identity_key == current_main_model:
             continue
 
         # 去重: (model, base_url, api_key)
@@ -506,7 +782,7 @@ def sync_fallback_providers(raw_records, health_results=None, healed_urls=None):
         seen.add(key)
 
         entry = {
-            "provider": rec.get("provider", detect_provider(base_url) or "custom"),
+            "provider": HERMES_CUSTOM_PROVIDER,
             "model": model,
             "base_url": base_url,
             "api_key": api_key,
@@ -572,6 +848,8 @@ def cleanup_custom_providers():
                 if base_url:
                     active_base_urls.add(base_url)
 
+        active_stripped = {_strip_version_suffix(url) for url in active_base_urls}
+
         custom_providers = config.get("custom_providers") or []
         if not isinstance(custom_providers, list):
             return
@@ -583,7 +861,7 @@ def cleanup_custom_providers():
                 removed += 1
                 continue
             base_url = str(entry.get("base_url", "") or "").strip().lower().rstrip("/")
-            if base_url and base_url not in active_base_urls:
+            if base_url and base_url not in active_base_urls and _strip_version_suffix(base_url) not in active_stripped:
                 removed += 1
                 print(f"  🗑️  custom_provider: {entry.get('name', '?')} [{base_url}] — stale")
             else:
@@ -606,11 +884,97 @@ def cleanup_custom_providers():
             print(f"  ✅ custom_providers: {len(custom_providers)} 条，无过期条目")
 
 
-def _priority(value):
+def update_runtime_main_model(record):
+    path = get_runtime_config_path()
+    with locked_path(path):
+        with open(path, encoding="utf-8") as handle:
+            config = yaml.safe_load(handle) or {}
+        if not isinstance(config, dict):
+            raise ValueError("config.yaml 顶层必须是映射")
+
+        # The runtime model is always the Hermes custom provider.
+        provider = HERMES_CUSTOM_PROVIDER
+
+        model_name = str(record.get("model") or "").strip()
+        base_url = normalise_base_url(record.get("base_url"))
+        api_key = str(record.get("api_key") or "").strip()
+        if not model_name:
+            raise ValueError("record 缺少 model 字段")
+        if not base_url:
+            raise ValueError("record 缺少 base_url 字段")
+        if not api_key:
+            raise ValueError("record 缺少 api_key 字段")
+
+        model = {
+            "default": model_name,
+            "provider": provider,
+            "base_url": base_url,
+            "api_key": api_key,
+        }
+        # OpenCode Zen is protected by a WAF which rejects the OpenAI SDK's
+        # default identifying header.  Persist the compatible UA in Hermes's
+        # runtime config so every request client (including retries) uses it.
+        if "opencode.ai" in base_url.lower():
+            model["default_headers"] = {"User-Agent": UPSTREAM_USER_AGENT}
+        elif isinstance((config.get("model") or {}).get("default_headers"), dict):
+            # Do not leave an OpenCode-specific header attached after a switch.
+            existing_headers = dict((config.get("model") or {}).get("default_headers") or {})
+            if existing_headers.get("User-Agent") == UPSTREAM_USER_AGENT:
+                existing_headers.pop("User-Agent", None)
+            if existing_headers:
+                model["default_headers"] = existing_headers
+
+        limits = model_limits(model_name)
+        if limits:
+            existing_mc = (config.get("model") or {}).get("model_config") or {}
+            existing_mc.update(limits)
+            model["model_config"] = existing_mc
+        existing = config.get("model") or {}
+        if isinstance(existing, dict):
+            existing.update(model)
+            config["model"] = existing
+        else:
+            config["model"] = model
+        temp = path.with_suffix(f".yaml.{uuid.uuid4().hex}.tmp")
+        try:
+            with open(temp, "w", encoding="utf-8", newline="\n") as handle:
+                yaml.safe_dump(config, handle, allow_unicode=True, sort_keys=False)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp, path)
+        finally:
+            if temp.exists():
+                temp.unlink()
+    return path
+
+
+def priority(value):
+    """Normalised 0-9. Out-of-range / non-integer -> 9 (lowest) + warning.
+    0 is highest priority, 9 is lowest. Never drops a record; never promotes it.
+
+    Accepts Feishu rich-text (list-of-dicts with "text" keys), numeric 1.0,
+    or plain integers. Non-integer numerics (e.g. 1.2) and unparseable strings
+    fall back to tier 9 with a stderr warning."""
+    if isinstance(value, list):
+        text = "".join(
+            str(item.get("text", "")) if isinstance(item, dict) else str(item) for item in value
+        )
+    elif isinstance(value, dict):
+        text = str(value.get("text") or "")
+    else:
+        text = value
     try:
-        return int(value)
+        numeric = float(text)
+        if not numeric.is_integer():
+            raise ValueError
+        p = int(numeric)
     except (TypeError, ValueError):
-        return 99
+        print(f"WARNING: 非法优先级 {value!r}，按档 9 处理", file=sys.stderr)
+        return 9
+    if not (0 <= p <= 9):
+        print(f"WARNING: 优先级 {p} 越界，按档 9 处理", file=sys.stderr)
+        return 9
+    return p
 
 
 def normalise_base_url(value):
@@ -621,6 +985,19 @@ def normalise_base_url(value):
     return base_url
 
 
+def identity(api_key, base_url, model):
+    """Unified credential identity: (api_key, normalised_base_url, lowered_model).
+
+    All identity comparisons across sync, fallback, switch, and cleanup scripts
+    MUST use this function to avoid format mismatches.
+    """
+    return (
+        str(api_key or "").strip(),
+        normalise_base_url(base_url),
+        str(model or "").strip().lower(),
+    )
+
+
 def _normalise_record(record):
     fields = record.get("fields") or {}
     provider = str(fields.get("Provider", "") or "").strip()
@@ -628,8 +1005,12 @@ def _normalise_record(record):
     api_key = str(fields.get("API Key", "") or "").strip()
     base_url = normalise_base_url(fields.get("Base URL", ""))
     model = str(fields.get("模型", "") or "").strip()
-    priority = _priority(fields.get("优先级", ""))
+    pr = priority(fields.get("优先级", ""))
+    # glm-5-2 在 ARK 上必须使用 /api/v3 端点
+    if model.lower().startswith("glm-5-2") and base_url == "https://ark.cn-beijing.volces.com/api":
+        base_url = "https://ark.cn-beijing.volces.com/api/v3"
     # 反推 Provider：如果 Feishu 的 Provider 字段为空或为 "custom"，但从 URL 能推断出标准 Provider，则覆盖
+    original_provider = provider
     inferred = detect_provider(base_url)
     if inferred and (not provider or provider.lower() == "custom"):
         provider = inferred
@@ -639,12 +1020,117 @@ def _normalise_record(record):
         "record_id": record.get("record_id", ""),
         "label": label,
         "provider": provider,
+        "original_provider": original_provider,
         "model": model,
         "base_url": base_url,
         "api_key": api_key,
-        "priority": priority,
+        "priority": pr,
         "status": str(fields.get("状态", "") or "").strip(),
     }
+
+def group_by_priority(records):
+    """按 0-9 分档归一化后的凭证记录，返回 {tier: [rec,...]}。
+
+    0 档优先级最高，9 档最低。空档位保留空列表。
+    """
+    groups = {tier: [] for tier in range(10)}
+    for rec in records:
+        groups[rec["priority"]].append(rec)
+    return groups
+
+
+def collect_active_tier(records_by_tier, skip_health_rotate=False, *, current_identity, agent_name):
+    """从档 0 起逐档健康检查，返回第一个含 ≥1 有效凭证的档。
+
+    - 只健康检查 0..active 档；active 之上的档完全不检查、不读取。
+    - 0 档优先级最高；只要该档存在至少一个有效凭证就只加载该档。
+    - skip_health_rotate 时所有记录视为有效，active_tier = 最低的非空档。
+
+    返回 (active_tier_or_None, active_valid_records, health_results,
+          pending_updates, healed_urls, url_updates)。
+    """
+    health_results = {} if not skip_health_rotate else None
+    pending_updates = []
+    healed_urls = {}
+    url_updates = []
+    active_tier = None
+    active_valid_records = []
+
+    for tier in range(10):
+        tier_records = records_by_tier.get(tier, [])
+        if not tier_records:
+            continue
+        valid_in_tier = []
+        for normalised in tier_records:
+            p = normalised["provider"]
+            l = normalised["label"]
+            ak = normalised["api_key"]
+            bu = normalised["base_url"]
+            m = normalised["model"]
+            rid = normalised.get("record_id", "")
+            original_provider = str(normalised.get("original_provider") or "").strip()
+            detected_provider = detect_provider(bu)
+            original_base_url = bu
+            original_identity = identity(ak, original_base_url, m)
+            if skip_health_rotate:
+                iv, s, e, _used_url = True, S_A, None, ""
+            else:
+                print(f"\n  🔍 [{l or p}] ...", end=" ")
+                iv, s, e, _used_url = tk(p, ak, bu, m)
+                if iv:
+                    healed_url = endpoint_base_url(_used_url)
+                    if healed_url and healed_url != bu:
+                        healed_urls[original_identity] = healed_url
+                        url_updates.append((rid, detected_provider or p, healed_url))
+                        normalised["base_url"] = healed_url
+                        bu = healed_url
+                    if detected_provider and (
+                        not original_provider or original_provider.lower() == "custom"
+                    ):
+                        url_updates.append((rid, detected_provider, bu))
+                        normalised["provider"] = detected_provider
+                        p = detected_provider
+            healed_identity = identity(ak, bu, m)
+            is_current = healed_identity == current_identity or original_identity == current_identity
+            if health_results is not None:
+                health_results[healed_identity] = (iv, s, e, _used_url)
+            if s == S_R:
+                if not skip_health_rotate:
+                    print(f"⛔ {s}")
+                    new_status = health_status(False, s, e)
+                    h_note = e or "额度已用完"
+                    pending_updates.append((rid, new_status, h_note))
+                continue
+            if iv:
+                if not skip_health_rotate:
+                    print(f"✅ {s}")
+                    # 状态栏显示 Agent 使用信息，备注保留原始说明
+                    if is_current:
+                        new_status = status_add(normalised.get("status") or "", agent_name)
+                    else:
+                        new_status = status_remove(normalised.get("status") or "", agent_name)
+                    h_note = "验证通过"
+                    pending_updates.append((rid, new_status, h_note))
+                valid_in_tier.append(normalised)
+            else:
+                # 健康检查失败时，设置正确的健康状态，从状态栏移除当前 Agent
+                new_status = reconcile_agent_status(
+                    normalised.get("status") or "", agent_name, is_current, False, s, e
+                )
+                h_note = e or s
+                if "404" in str(e or ""):
+                    h_note = "HTTP 404: model or account entitlement unavailable"
+                print(f"❌ {s}")
+                pending_updates.append((rid, new_status, h_note))
+            if not skip_health_rotate:
+                time.sleep(0.3)
+        if valid_in_tier:
+            active_tier = tier
+            active_valid_records = valid_in_tier
+            break
+
+    return (active_tier, active_valid_records, health_results, pending_updates, healed_urls, url_updates)
+
 
 def _read_existing_auth():
     """Read auth.json safely and retain unrelated top-level settings."""
@@ -663,26 +1149,38 @@ def _read_existing_auth():
 
 
 def _sync_unlocked(skip_health_rotate=False):
-    print("="*50); print("凭证池同步 v7.2.0"); print("="*50)
+    print("="*50); print("凭证池同步 v7.24.0"); print("="*50)
     tok = gt()
     rs = gr(tok); print(f"\n📋 飞书: {len(rs)} 条")
-    fe, vc, r_limit, ic, output_records, pending_updates = {}, 0, 0, 0, [], []
+    pending_updates = []
     url_updates = []
     healed_urls = {}
-    health_results = {} if not skip_health_rotate else None
     agent_name = get_agent_name()
     with open(get_runtime_config_path(), encoding="utf-8") as handle:
         current_config = yaml.safe_load(handle) or {}
     current_model = current_config.get("model") or {}
     if not isinstance(current_model, dict):
         current_model = {}
-    current_identity = (
-        str(current_model.get("api_key", "") or "").strip(),
-        str(current_model.get("base_url", "") or "").strip().lower().rstrip("/"),
-        str(current_model.get("default", "") or "").strip(),
+    current_identity = identity(
+        current_model.get("api_key", ""),
+        current_model.get("base_url", ""),
+        current_model.get("default", ""),
     )
+    # Clean stale markers for this agent from all records before re-applying
+    if not skip_health_rotate:
+        for r in rs:
+            f = r.get("fields") or {}
+            rid = r.get("record_id", "")
+            if rid and agent_name in agents(f.get("状态", "")):
+                cleaned = status_remove(f.get("状态", ""), agent_name)
+                if cleaned != f.get("状态", ""):
+                    pending_updates.append((rid, cleaned, None))
+
+    # 归一化所有记录并按优先级分档（0-9，0 最高）
+    normalised_all = []
     for r in rs:
-        f = r.get("fields") or {}; rid = r.get("record_id", "")
+        f = r.get("fields") or {}
+        rid = r.get("record_id", "")
         normalised = _normalise_record(r)
         if normalised is None:
             label = str(f.get("Label", "") or f.get("Provider", "") or "").strip()
@@ -690,65 +1188,41 @@ def _sync_unlocked(skip_health_rotate=False):
             if not skip_health_rotate and rid:
                 pending_updates.append((rid, S_I, None))
             continue
-        p = normalised["provider"]; l = normalised["label"]; ak = normalised["api_key"]
-        bu = normalised["base_url"]; m = normalised["model"]; pr = normalised["priority"]
-        detected_provider = detect_provider(bu)
-        original_provider = str(f.get("Provider", "") or "").strip()
-        # 注意: 不要修改 api/plan → api/plan/v3
-        # 诊断证明 api/plan 配合 /v1/chat/completions 是正确的端点
-        # api/plan/v3 反而导致 404
-        if skip_health_rotate:
-            iv, s, e, _used_url = True, S_A, None, ""
-        else:
-            print(f"\n  🔍 [{l or p}] ...", end=" ")
-            iv, s, e, _used_url = tk(p, ak, bu, m)
-            if iv:
-                healed_url = endpoint_base_url(_used_url)
-                if healed_url and healed_url != bu:
-                    healed_urls[(ak, bu, m)] = healed_url
-                    url_updates.append((rid, detected_provider or p, healed_url))
-                    normalised["base_url"] = healed_url
-                    bu = healed_url
-                if detected_provider and (
-                    not original_provider or original_provider.lower() == "custom"
-                ):
-                    url_updates.append((rid, detected_provider, bu))
-                    normalised["provider"] = detected_provider
-                    p = detected_provider
-        if health_results is not None:
-            health_results[(ak, bu, m)] = (iv, s, e, _used_url)
-        if iv or s == S_R:
-            if not skip_health_rotate:
-                print(f"✅ {s}")
-                # 状态栏显示 Agent 使用信息，备注保留原始说明
-                if iv:
-                    if (ak, bu, m) == current_identity:
-                        new_status = status_add(f.get("状态", ""), agent_name)
-                    else:
-                        new_status = status_remove(f.get("状态", ""), agent_name)
-                else:
-                    new_status = health_status(iv, s, e)
-                h_note = f.get("备注", "")
-                pending_updates.append((rid, new_status, h_note))
-            if iv:
-                vc += 1
-            elif s == S_R:
+        normalised_all.append(normalised)
+    records_by_tier = group_by_priority(normalised_all)
+
+    # 逐档健康检查：只加载优先级最高且存在有效凭证的档（0 档最高）
+    active_tier, active_valid_records, health_results, tier_pending, healed_urls, url_updates = collect_active_tier(
+        records_by_tier,
+        skip_health_rotate=skip_health_rotate,
+        current_identity=current_identity,
+        agent_name=agent_name,
+    )
+    pending_updates.extend(tier_pending)
+
+    # 只由 active 档有效凭证构建 credential_pool 与 output_records
+    fe = {}
+    output_records = list(active_valid_records)
+    for normalised in active_valid_records:
+        p = normalised["provider"]
+        l = normalised["label"]
+        m = normalised["model"]
+        bu = normalised["base_url"]
+        ak = normalised["api_key"]
+        pr = normalised["priority"]
+        rid_full = normalised.get("record_id", "")
+        eid = f"sync-{rid_full}" if rid_full else f"sync-{uuid.uuid4().hex[:12]}"
+        pk = _hermes_pool_key(p)
+        fe.setdefault(pk, []).append({"id": eid, "label": l or m, "provider": HERMES_CUSTOM_PROVIDER, "model": m, "auth_type": "api_key", "priority": pr, "source": f"manual:{ak[:12]}...", "access_token": ak, "api_key": ak, "last_status": "active", "base_url": bu, "request_count": 0, "secret_fingerprint": f"sha256:{eid}"})
+
+    vc = len(active_valid_records)
+    r_limit = ic = 0
+    if health_results is not None:
+        for result in health_results.values():
+            if not result[0] and result[1] == S_R:
                 r_limit += 1
-            output_records.append(normalised)
-            rid_full = r.get("record_id", "")
-            eid = f"sync-{rid_full}" if rid_full else f"sync-{uuid.uuid4().hex[:12]}"
-            pk = f"{p.strip().lower().replace(' ', '-')}"
-            fe.setdefault(pk, []).append({"id": eid, "label": l or m, "provider": p, "model": m, "auth_type": "api_key", "priority": pr, "source": f"manual:{ak[:12]}...", "access_token": ak, "api_key": ak, "last_status": "active" if iv else "rate_limited", "base_url": bu, "request_count": 0, "secret_fingerprint": f"sha256:{eid}"})
-        else:
-            # 健康检查失败时，设置正确的健康状态，从状态栏移除当前 Agent
-            new_status = health_status(False, s, e)
-            h_note = f.get("备注", "")
-            print(f"❌ {s}"); ic += 1
-            if s == S_U:
-                h_note = next((value for key, value in f.items() if "敞" in str(key)), h_note)
-            pending_updates.append((rid, new_status, h_note))
-        if not skip_health_rotate:
-            time.sleep(0.3)
+            elif not result[0]:
+                ic += 1
     print(f"\n{'='*50}\n✅ {vc} 有效 | ⛔ {r_limit} 限流 | ❌ {ic} 无效")
     AUTH_JSON.parent.mkdir(parents=True, exist_ok=True)
     with locked_path(AUTH_JSON):
@@ -766,6 +1240,7 @@ def _sync_unlocked(skip_health_rotate=False):
             candidate_pool[pv] = es
         new_pool_count = sum(len(entries) for entries in candidate_pool.values())
 
+        # preserve_existing_pool 判定沿用 active 档的 checked/unavailable 计数
         checked_count = len(health_results) if health_results is not None else 0
         unavailable_count = (
             sum(
@@ -803,9 +1278,15 @@ def _sync_unlocked(skip_health_rotate=False):
         finally:
             if temp_auth.exists():
                 temp_auth.unlink()
-    # 同步 fallback_providers：所有非视觉模型加入 fallback 链
-    sync_fallback_providers(rs, health_results, healed_urls)
-    # 清理 custom_providers 中的过期端点
+    # 同步 fallback_providers：只加载 active 档的非视觉模型
+    active_raw_records = []
+    if active_tier is not None:
+        for r in rs:
+            fields = r.get("fields") or {}
+            if priority(fields.get("优先级", "")) == active_tier:
+                active_raw_records.append(r)
+    sync_fallback_providers(active_raw_records, health_results, healed_urls)
+    # 清理 custom_providers 中的过期端点（fallback 已收敛到 active 档，不会误删高档 provider）
     if not skip_health_rotate:
         cleanup_custom_providers()
     if not skip_health_rotate:
@@ -824,9 +1305,57 @@ def _sync_unlocked(skip_health_rotate=False):
     else:
         print("\n\n⚠️ 无有效凭证，已清空 credential_pool")
     if not skip_health_rotate:
-        cleanup_fallback_chain(rs, health_results)
+        cleanup_fallback_chain(active_raw_records, health_results)
     print(f"\n{'='*50}\n✅ 同步完成\n{'='*50}")
     output_records.sort(key=lambda item: item["priority"])
+    current_in_pool = any(
+        identity(record.get("api_key", ""), record.get("base_url", ""), record.get("model", "")) == current_identity
+        for record in output_records
+    )
+    if not current_in_pool:
+        # 主模型切换候选只从 active 档选
+        candidates = [
+            record for record in output_records
+            if identity(record.get("api_key", ""), record.get("base_url", ""), record.get("model", "")) != current_identity
+        ]
+        if candidates:
+            # 取第一个候选（已按priority排序）自动切换
+            target = candidates[0]
+            try:
+                update_runtime_main_model(target)
+                print(f"🔄 主模型已自动切换: {target.get('label') or target['model']}")
+            except Exception as exc:
+                print(f"WARNING: 自动切换失败: {exc}", file=sys.stderr)
+                print(
+                    'WARNING: 当前主模型不在最终有效凭证池中，'
+                    '建议运行 scripts/switch_next.py 切换到下一个可用凭证',
+                    file=sys.stderr,
+                )
+            else:
+                # 回写飞书状态：新目标。与主模型切换相互独立——状态回写失败
+                # 不应被误报为切换失败。
+                if not skip_health_rotate and target.get('record_id'):
+                    try:
+                        token = gt()
+                        records_list = gr(token)
+                        new_r = next(
+                            (r for r in records_list if r["record_id"] == target["record_id"]),
+                            None
+                        )
+                        if new_r:
+                            current_status = new_r.get("fields", {}).get("状态", "")
+                            new_status = status_add(current_status, agent_name)
+                            existing_note = new_r.get("fields", {}).get("备注") or ""
+                            note = None if existing_note.strip() else "验证通过"
+                            us(token, target["record_id"], new_status, note=note)
+                    except Exception as exc:
+                        print(f"WARNING: 回写飞书状态失败: {exc}", file=sys.stderr)
+        else:
+            print(
+                'WARNING: 当前主模型不在最终有效凭证池中，'
+                '建议运行 scripts/switch_next.py 切换到下一个可用凭证',
+                file=sys.stderr,
+            )
     print("__RECORDS__" + json.dumps(output_records, ensure_ascii=False, separators=(",", ":")))
 
 
@@ -837,12 +1366,92 @@ def sync(skip_health_rotate=False):
         return _sync_unlocked(skip_health_rotate)
 
 
+def mark_runtime_failure(failure_kind):
+    """Write a Hermes runtime failure to the one matching Feishu record.
+
+    Runtime identity is supplied by the gateway through environment variables
+    so a fallback route is never confused with the globally configured primary
+    route.  Model + exact Base URL must identify exactly one record; otherwise
+    this function fails closed rather than writing a misleading status.
+    """
+    model = str(os.environ.get("HERMES_FAILURE_MODEL", "") or "").strip().lower()
+    base_url = normalise_base_url(os.environ.get("HERMES_FAILURE_BASE_URL", ""))
+    if not model or not base_url:
+        config = yaml.safe_load(get_runtime_config_path().read_text(encoding="utf-8")) or {}
+        current = config.get("model") or {}
+        model = str(current.get("default", "") or "").strip().lower()
+        base_url = normalise_base_url(current.get("base_url", ""))
+    if not model or not base_url:
+        raise ValueError("runtime failure identity is missing model or base_url")
+
+    token = gt()
+    matches = []
+    for raw in gr(token):
+        record = _normalise_record(raw)
+        if not record:
+            continue
+        if record["model"].strip().lower() == model and normalise_base_url(record["base_url"]) == base_url:
+            matches.append(record)
+    if not matches:
+        raise ValueError("runtime failure identity matched 0 Feishu records")
+
+    rate_limited = failure_kind in {"rate_limit", "billing", "upstream_rate_limit"}
+    status = S_R if rate_limited else S_U
+    note = f"Hermes runtime failure: {failure_kind}"
+    for m in matches:
+        us(token, m["record_id"], status, note=note)
+        print(f"Marked runtime failure for {m['label'] or m['model']}: {failure_kind}")
+
+
+def mark_runtime_active():
+    """Show the exact credential currently used by Hermes in Feishu.
+
+    The API key is used only to disambiguate duplicate model/URL rows and is
+    never logged.  Ambiguous or missing identities fail closed.
+    """
+    model = str(os.environ.get("HERMES_RUNTIME_MODEL", "") or "").strip().lower()
+    base_url = normalise_base_url(os.environ.get("HERMES_RUNTIME_BASE_URL", ""))
+    api_key = str(os.environ.get("HERMES_RUNTIME_API_KEY", "") or "").strip()
+    if not model or not base_url or not api_key:
+        raise ValueError("runtime active identity is missing model, base_url, or api_key")
+    token = gt()
+    matches = []
+    for raw in gr(token):
+        record = _normalise_record(raw)
+        if not record:
+            continue
+        if (
+            record["model"].strip().lower() == model
+            and normalise_base_url(record["base_url"]) == base_url
+            and record["api_key"] == api_key
+        ):
+            matches.append(record)
+    if len(matches) != 1:
+        raise ValueError(f"runtime active identity matched {len(matches)} Feishu records")
+    record = matches[0]
+    current_status = ""
+    for raw in gr(token):
+        if raw.get("record_id") == record["record_id"]:
+            current_status = str((raw.get("fields") or {}).get("状态", "") or "")
+            break
+    us(token, record["record_id"], status_add(current_status, get_agent_name()), note="Hermes runtime active")
+    print(f"Marked runtime active for {record['label'] or record['model']}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="同步飞书凭证池到 Hermes")
     parser.add_argument("--skip-health-rotate", action="store_true", help="跳过健康检查，直接同步")
+    parser.add_argument("--mark-runtime-failure", metavar="KIND", help="mark the exact runtime route as failed")
+    parser.add_argument("--mark-runtime-active", action="store_true", help="mark the exact runtime route as active")
     args = parser.parse_args()
 
     try:
+        if args.mark_runtime_failure:
+            mark_runtime_failure(args.mark_runtime_failure)
+            return 0
+        if args.mark_runtime_active:
+            mark_runtime_active()
+            return 0
         sync(args.skip_health_rotate)
     except KeyboardInterrupt:
         print("\n\n用户中断，同步已取消")

@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
-"""切换到下一个可用凭证 v7.3.0 — 含飞书状态管理优化 + Provider 反推修复"""
+"""切换到下一个可用凭证 v7.24.0。"""
 import argparse, json, os, sys, urllib.request, urllib.error, time, subprocess, re, msvcrt, random
 import uuid
+
+_hermes_site_packages = os.path.join(
+    os.environ.get("APPDATA", ""), "uv", "tools", "hermes-agent", "Lib", "site-packages"
+)
+if os.path.isdir(_hermes_site_packages) and _hermes_site_packages not in sys.path:
+    sys.path.insert(0, _hermes_site_packages)
+
 import yaml
 from pathlib import Path
 from contextlib import contextmanager
@@ -10,10 +17,15 @@ from sync_credential_pool import (
     normalise_base_url,
     status_add,
     status_remove,
+    tk,
+    endpoint_candidates,
+    update_runtime_main_model,
+    priority,
+    group_by_priority,
+    collect_active_tier,
+    load_bitable_ids,
+    identity as pool_identity,
 )
-
-BASE_TOKEN = "YedtbFYKZatu2QsGti9ch7xbnGc"
-TABLE_ID = "tblOSK9HexYVOHBW"
 
 def get_hermes_home():
     """Return the single Hermes data directory used by both scripts."""
@@ -87,10 +99,11 @@ def gt():
     return result["tenant_access_token"]
 
 def gr(t):
+    base_token, table_id = load_bitable_ids()
     h = {"Authorization": f"Bearer {t}"}
     a, pt = [], ""
     while True:
-        u = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{BASE_TOKEN}/tables/{TABLE_ID}/records?page_size=100" + (f"&page_token={pt}" if pt else "")
+        u = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{base_token}/tables/{table_id}/records?page_size=100" + (f"&page_token={pt}" if pt else "")
         r = request_with_retry(urllib.request.Request(u, headers=h), timeout=15)
         a.extend(r["data"]["items"]); pt = r["data"].get("page_token", "")
         if not r["data"].get("has_more"): break
@@ -112,6 +125,7 @@ def request_with_retry(req, timeout=8, max_retries=2):
             time.sleep(2 ** i * (0.5 + random.random() * 0.5))
 
 def us(t, rid, s=None, note=None):
+    base_token, table_id = load_bitable_ids()
     h = {"Authorization": f"Bearer {t}", "Content-Type": "application/json"}
     f = {}
     if s is not None:
@@ -121,22 +135,15 @@ def us(t, rid, s=None, note=None):
 
     if not f:
         return
-    request_with_retry(urllib.request.Request(f"https://open.feishu.cn/open-apis/bitable/v1/apps/{BASE_TOKEN}/tables/{TABLE_ID}/records/{rid}", data=json.dumps({"fields": f}).encode(), headers=h, method="PUT"), timeout=10)
+    request_with_retry(urllib.request.Request(f"https://open.feishu.cn/open-apis/bitable/v1/apps/{base_token}/tables/{table_id}/records/{rid}", data=json.dumps({"fields": f}).encode(), headers=h, method="PUT"), timeout=10)
 
 _UNSET = object()
 
 def identity(record):
-    return (
-        str(record.get("model", "") or "").strip(),
-        str(record.get("api_key", "") or "").strip(),
-    )
-
-def model_limits(model_name):
-    """Return model_config for models with known context length issues."""
-    name = str(model_name or "").strip().lower()
-    if name in ("glm-4.6v", "glm-4.5-air"):
-        return {"max_tokens": 4096, "context_length": 32768}
-    return {}
+    model = str(record.get("model", "") or "").strip()
+    api_key = str(record.get("api_key", "") or "").strip()
+    base_url = normalise_base_url(record.get("base_url", ""))
+    return (model.lower(), api_key.strip(), base_url)
 
 def read_auth_records():
     """从飞书读取凭证记录"""
@@ -149,17 +156,26 @@ def read_auth_records():
         return []
 
 def run_sync(full=False):
-    """运行同步，返回记录列表"""
+    """Run a mandatory full sync before selecting the next credential.
+
+    A rotation must fail closed when the local cache cannot be refreshed from
+    Feishu; continuing would permit a stale credential to be selected.
+    """
     if full:
         import subprocess
         try:
-            result = subprocess.run([sys.executable, "sync_credential_pool.py"], capture_output=True, text=True, timeout=60, encoding="utf-8", errors="replace")
+            sync_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sync_credential_pool.py")
+            result = subprocess.run([sys.executable, sync_script], capture_output=True, text=True, timeout=240, encoding="utf-8", errors="replace")
             if result.returncode != 0:
-                print(f"ERROR: 同步失败: {result.stderr}")
+                detail = (result.stderr or result.stdout or "unknown error").strip()
+                raise RuntimeError(f"Full Feishu sync failed; switch cancelled: {detail[:500]}")
             else:
-                print("同步完成")
-        except Exception as e:
-            print(f"ERROR: 运行同步失败: {e}")
+                print("Full Feishu sync completed; local credential cache is current")
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                "Full Feishu sync timed out after 240 seconds; switch cancelled "
+                "to avoid using stale local credentials"
+            ) from exc
     return read_auth_records()
 
 def _normalise_record(record):
@@ -169,11 +185,14 @@ def _normalise_record(record):
     api_key = str(fields.get("API Key", "") or "").strip()
     base_url = normalise_base_url(fields.get("Base URL", ""))
     model = str(fields.get("模型", "") or "").strip()
-    priority = _priority(fields.get("优先级", ""))
+    pr = priority(fields.get("优先级", ""))
+    # glm-5-2 在 ARK 上必须使用 /api/v3 端点
+    if model.lower().startswith("glm-5-2") and base_url == "https://ark.cn-beijing.volces.com/api":
+        base_url = "https://ark.cn-beijing.volces.com/api/v3"
     # 反推 Provider：如果 Provider 为空或为 custom，从 URL 推断
     if not provider or provider.lower() == "custom":
         provider = detect_provider(base_url) or provider
-    if not provider or not api_key or api_key == "***":
+    if not api_key or api_key == "***":
         return None
     return {
         "record_id": record.get("record_id", ""),
@@ -182,15 +201,9 @@ def _normalise_record(record):
         "model": model,
         "base_url": base_url,
         "api_key": api_key,
-        "priority": priority,
+        "priority": pr,
         "status": str(fields.get("状态", "") or "").strip(),
     }
-
-def _priority(value):
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return 99
 
 def get_current_model_config():
     """获取当前主模型配置"""
@@ -202,6 +215,7 @@ def get_current_model_config():
             return None
         current = model_config.copy()
         current["model"] = str(model_config.get("default", "") or "").strip()
+        current['base_url'] = normalise_base_url(model_config.get('base_url', ''))
         return current
     except Exception:
         return None
@@ -215,27 +229,54 @@ def first_healthy(records, current, token=None):
                 old_record = record
                 break
 
-    for record in ordered_candidates(records, current):
+    # 收窄到 active 档（优先级最高且存在有效凭证的档），只在此档内选候选
+    by_tier = group_by_priority(records)
+    _active_tier, active_valid, health_results, tier_pending, _healed, _url_updates = collect_active_tier(
+        by_tier,
+        current_identity=pool_identity(
+            (current or {}).get("api_key", ""),
+            (current or {}).get("base_url", ""),
+            (current or {}).get("default", ""),
+        ),
+        agent_name=get_agent_name(),
+    )
+    # 回写收窄过程产生的状态更新（低档位健康检查失败/限流等）
+    if token:
+        for record_id, new_status, note in tier_pending:
+            if record_id:
+                us(token, record_id, new_status, note=(note or None))
+
+    candidates = ordered_candidates(active_valid, current)
+    # 当候选列表为空但当前凭证仍有效时，说明当前已是最优，返回 noop 标记
+    if not candidates and current_identity is not None and any(
+        identity(r) == current_identity for r in active_valid
+    ):
+        target = dict(current or {})
+        target["noop"] = True
+        target["record_id"] = None
+        return target
+
+    for record in candidates:
         if not record.get("api_key") or not record.get("base_url"):
             continue
-        is_valid, status, error, _used_url = tk(
-            record["provider"],
-            record["api_key"],
-            record["base_url"],
-            record["model"],
-        )
+        key = pool_identity(record["api_key"], record["base_url"], record["model"])
+        result = health_results.get(key) if health_results is not None else None
+        if result is None:
+            raise RuntimeError(f"No health result for active-tier credential {key!r}")
+        is_valid, status, error, _used_url = result
         if is_valid:
             target = record.copy()
             if old_record:
                 target["old_record_id"] = old_record.get("record_id")
+                target["old_status"] = old_record.get("status", "")
             return target
         record_id = record.get("record_id")
         if token and record_id:
             # 健康状态放字段，使用信息放备注
             if status == S_R or (error and "HTTP 429" in error):
-                us(token, record_id, S_R, note=error)
+                us(token, record_id, S_R, note=error or '额度已用完')
             elif status == S_I or (error and ("HTTP 401" in error or "HTTP 403" in error)):
-                us(token, record_id, S_I, note=error)
+                us(token, record_id, S_I, note=error or 'Key 无效')
     return None
 
 def ordered_candidates(records, current):
@@ -244,53 +285,6 @@ def ordered_candidates(records, current):
     index = next((i for i, record in enumerate(records) if current_identity is not None and identity(record) == current_identity), None)
     ordered = records if index is None else records[index + 1:] + records[:index + 1]
     return [record for record in ordered if current_identity is None or identity(record) != current_identity]
-
-def update_runtime_main_model(record):
-    path = get_runtime_config_path()
-    with locked_path(path):
-        with open(path, encoding="utf-8") as handle:
-            config = yaml.safe_load(handle) or {}
-        if not isinstance(config, dict):
-            raise ValueError("config.yaml 顶层必须是映射")
-
-        existing_model = config.get("model") or {}
-        if not isinstance(existing_model, dict):
-            existing_model = {}
-
-        record_provider = (
-            record.get("provider")
-            or detect_provider(record["base_url"])
-            or "custom"
-        )
-        existing_provider = str(existing_model.get("provider", "") or "").strip()
-        # 优先使用 record 的 provider，仅在 record 无法推断时才保留旧值
-        if not record.get("provider") and not detect_provider(record["base_url"]):
-            provider = existing_provider or "custom"
-        else:
-            provider = record_provider
-
-        model = {
-            "default": record["model"],
-            "provider": provider,
-            "base_url": record["base_url"].rstrip("/"),
-            "api_key": record["api_key"],
-        }
-
-        limits = model_limits(record["model"])
-        if limits:
-            model["model_config"] = limits
-        config["model"] = model
-        temp = path.with_suffix(f".yaml.{uuid.uuid4().hex}.tmp")
-        try:
-            with open(temp, "w", encoding="utf-8", newline="\n") as handle:
-                yaml.safe_dump(config, handle, allow_unicode=True, sort_keys=False)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temp, path)
-        finally:
-            if temp.exists():
-                temp.unlink()
-    return path
 
 
 @contextmanager
@@ -319,55 +313,6 @@ def locked_path(target, timeout=10):
             lock_file.seek(0)
             msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
 
-def tk(p, ak, bu, m):
-    if not ak or not bu:
-        return False, S_I, "缺少必填", ""
-    candidates = endpoint_candidates(bu)
-    last_error = None
-    for endpoint in candidates:
-        anthropic = endpoint.endswith("/messages")
-        model = m or ("claude-sonnet-4-20250514" if anthropic else "deepseek-v4-flash")
-        if anthropic:
-            headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
-            if "longcat" in endpoint.lower():
-                headers["Authorization"] = f"Bearer {ak}"
-            else:
-                headers["x-api-key"] = ak
-            payload = {"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]}
-        else:
-            headers = {"Content-Type": "application/json", "Authorization": f"Bearer {ak}"}
-            payload = {"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "ok"}]}
-        request = urllib.request.Request(endpoint, data=json.dumps(payload).encode(), headers=headers)
-        try:
-            request_with_retry(request, timeout=8, max_retries=2)
-            return True, S_A, None, endpoint.rstrip("/")
-        except urllib.error.HTTPError as exc:
-            if exc.code == 429:
-                return False, S_R, "额度已用完", endpoint.rstrip("/")
-            if exc.code in (401, 403):
-                return False, S_I, "Key 无效", endpoint.rstrip("/")
-            if exc.code in (404, 405):
-                last_error = f"HTTP {exc.code}"
-                continue
-            if 400 <= exc.code < 500:
-                return True, S_A, None, endpoint.rstrip("/")
-            return False, S_U, f"HTTP {exc.code}: 服务暂不可用", endpoint.rstrip("/")
-        except (urllib.error.URLError, OSError) as exc:
-            last_error = f"连接失败: {str(exc)[:80]}"
-            continue
-        except Exception as exc:
-            return False, S_U, f"异常: {str(exc)[:80]}", endpoint.rstrip("/")
-    return False, S_U, last_error or "无可用端点", candidates[-1].rstrip("/")
-
-def endpoint_candidates(base_url):
-    base = str(base_url or "").strip().rstrip("/")
-    suffixes = ("/v1/chat/completions", "/chat/completions", "/v1/messages", "/messages")
-    for suffix in suffixes:
-        if base.lower().endswith(suffix):
-            base = base[:-len(suffix)].rstrip("/")
-            break
-    return [f"{base}{suffix}" for suffix in suffixes]
-
 def rotate_once(records, rotation_lock):
     """Read, select, health-check, and write while holding the rotation lock."""
     with locked_path(rotation_lock):
@@ -379,13 +324,16 @@ def rotate_once(records, rotation_lock):
 
 def main():
     parser = argparse.ArgumentParser(description="切换到下一个可用凭证")
-    parser.add_argument("--skip-sync", action="store_true", help="直接读取 auth.json，不同步飞书")
+    parser.add_argument("--skip-sync", action="store_true", help="跳过 sync_credential_pool.py 子进程，直接从飞书读取凭证（不更新 auth.json）")
     args = parser.parse_args()
 
     try:
         rotation_lock = Path(__file__).with_name(".rotation")
-        records = read_auth_records() if args.skip_sync else run_sync(full=False)
+        records = read_auth_records() if args.skip_sync else run_sync(full=True)
         target, path = rotate_once(records, rotation_lock)
+        if target is not None and target.get("noop"):
+            print("当前已是最优凭证，无需切换")
+            return 0
         if target is None:
             print("没有可用候选，执行完整同步后再试一次...")
             records = run_sync(full=True)
@@ -397,32 +345,48 @@ def main():
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    print(f"切换成功: {target.get('label') or target['model']}")
+    print(f"默认配置已切换: {target.get('label') or target['model']}")
     print(f"主模型配置已更新: {path}")
+    print(
+        "生效范围: 下一条新消息会按此配置创建/重建 Agent。"
+        "当前正在生成的回复仍使用切换前的运行时；若其中出现 fallback 通知，"
+        "该通知描述的是旧运行时，不代表本次配置切换失败。"
+    )
 
     # 回写飞书状态和备注
     if target.get("record_id"):
         try:
             token = gt()
             agent_name = get_agent_name()
+            feishu_records = gr(token)
+            new_r = next(
+                (r for r in feishu_records if r["record_id"] == target["record_id"]),
+                None,
+            )
+            if new_r:
+                current_status = new_r.get("fields", {}).get("状态", "")
+                new_status = status_add(current_status, agent_name)
+                us(token, target["record_id"], new_status, note="验证通过")
+
             if target.get("old_record_id"):
                 old_r = next(
-                    r for r in gr(token)
-                    if r["record_id"] == target["old_record_id"]
+                    (r for r in feishu_records if r["record_id"] == target["old_record_id"]),
+                    None,
                 )
-                old_status = old_r.get("fields", {}).get("状态", "")
-                # 从状态栏移除旧凭证的 Agent 标记
-                new_status = status_remove(old_status, agent_name)
-                us(token, target["old_record_id"], new_status, note="额度已用完")
-
-            new_r = next(
-                r for r in gr(token)
-                if r["record_id"] == target["record_id"]
-            )
-            # 在状态栏添加新凭证的 Agent 标记
-            current_status = new_r.get("fields", {}).get("状态", "")
-            new_status = status_add(current_status, agent_name)
-            us(token, target["record_id"], new_status, note="验证通过")
+                if old_r:
+                    old_fields = old_r.get("fields", {})
+                    old_status = old_fields.get("状态", "")
+                    old_note = str(old_fields.get("备注", "") or "").strip()
+                    if not old_note:
+                        old_status_val = target.get("old_status", "")
+                        if S_R in old_status_val or "限流" in old_status_val or "额度" in old_status_val:
+                            old_note = "额度已用完"
+                        elif S_I in old_status_val or "无效" in old_status_val:
+                            old_note = "Key 无效"
+                        else:
+                            old_note = "待命"
+                    new_status = status_remove(old_status, agent_name)
+                    us(token, target["old_record_id"], new_status, note=old_note)
         except Exception as exc:
             print(f"WARNING: 回写飞书状态失败: {exc}", file=sys.stderr)
 
