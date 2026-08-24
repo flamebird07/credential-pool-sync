@@ -197,7 +197,7 @@ def get_agent_name():
 
     hostname = socket.gethostname()
     mapping = {"上款电脑": "周公瑾", "87": "周公瑾", "200": "甘宁", "50": "郭奉孝"}
-    return mapping.get(hostname, f"unknown-{hostname}")
+    return mapping.get(hostname, f"Hermes({hostname})")
 
 def agents(s):
     """从状态字符串提取 agent 名单。"""
