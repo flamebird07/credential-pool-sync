@@ -439,6 +439,14 @@ def tk(p, ak, bu, m):
         for endpoint in endpoint_candidates(variant, p):
             if endpoint not in candidates:
                 candidates.append(endpoint)
+    # OpenCode Go mixes Anthropic and OpenAI-compatible models. Ox Alpha Free
+    # is OpenAI-compatible, so probe its documented chat endpoint before any
+    # Anthropic messages fallback.
+    provider_l = str(p or "").strip().lower()
+    model_l = str(m or "").strip().lower()
+    is_opencode = provider_l in {"opencode", "open code"} or "opencode" in (urlparse(bu).hostname or "").lower()
+    if is_opencode and not model_l.startswith(("minimax-", "qwen")):
+        candidates.sort(key=lambda endpoint: endpoint.endswith("/messages"))
     last_error = None
     # root_cause 仅在首次真实失败时写入；404/405 视为端点不存在，不覆盖它，
     # 避免后置的 404 抹掉更早的超时等首因。
@@ -493,6 +501,9 @@ def tk(p, ak, bu, m):
             if code == 429:
                 return False, S_R, "HTTP 429: rate limited", endpoint.rstrip("/")
             if code in (401, 403):
+                body_l = (body or b"").lower()
+                if code == 403 and b"error code: 1010" in body_l:
+                    return True, S_A, "HTTP 403: Cloudflare/WAF probe blocked", endpoint.rstrip("/")
                 return False, S_I, f"HTTP {code}: Key invalid", endpoint.rstrip("/")
             # 非 2xx 但未抛 HTTPError 的罕见情况，按服务暂不可用处理。
             root_cause = root_cause or f"HTTP {code}"
@@ -507,6 +518,12 @@ def tk(p, ak, bu, m):
             if exc.code == 429:
                 return False, S_R, "额度已用完", endpoint.rstrip("/")
             if exc.code in (401, 403):
+                try:
+                    body_l = (exc.read() or b"").lower()
+                except Exception:
+                    body_l = b""
+                if exc.code == 403 and b"error code: 1010" in body_l:
+                    return True, S_A, "HTTP 403: Cloudflare/WAF probe blocked", endpoint.rstrip("/")
                 # 非 Anthropic/longcat 的 /messages 端点返回 401/403 属于端点不匹配，
                 # 直接跳过并保留更早的错误信息（如 404 模型不存在）
                 if endpoint.endswith("/messages") and "anthropic" not in endpoint.lower() and "longcat" not in endpoint.lower():
