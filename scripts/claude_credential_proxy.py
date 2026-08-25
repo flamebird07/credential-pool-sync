@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Claude Code credential-pool proxy v7.24.0.
+"""Claude Code credential-pool proxy v7.26.0.
 
 The proxy keeps one stable local endpoint for Claude Code.  It reads its own
 Feishu Bitable (never Hermes' table) and retries a request with the next
