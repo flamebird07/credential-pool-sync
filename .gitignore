@@ -32,3 +32,9 @@ scripts/.rotation.lock
 
 # Runtime lock files
 *.lock.lock
+
+# Four-step harness artifacts
+.harness/
+outdir/
+prompts/
+workdir/

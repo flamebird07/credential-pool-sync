@@ -2,7 +2,7 @@
 ---
 name: credential-pool-sync
 description: "Synchronize, health-check, rotate, and reconcile credentials stored in Feishu Bitable for Hermes and Claude Code. Use when enabling the Claude Code credential pool, switching exhausted credentials, or managing Feishu credential-pool health."
-version: 7.24.0
+version: 7.26.0
 author: Hermes Agent
 platforms: [windows]
 metadata:
@@ -11,7 +11,7 @@ metadata:
     related_skills: [feishu-bitable, hermes-agent]
 ---
 
-# Credential Pool Sync v7.24.0
+# Credential Pool Sync v7.26.0
 
 This skill synchronizes API credentials from Feishu into Hermes `auth.json`, rotates the active model in `config.yaml`, and reconciles Feishu health/in-use status. The installed skill directory is canonical at:
 
@@ -433,6 +433,24 @@ credential-pool-sync/
 ```
 
 ## Version history
+
+### v7.26.0 (2026-08-25)
+
+- **四步法修复 ox-alpha-free 反复被标 ⚠️ 不可用（P-01~P-09，hermes-pool-oxalpha-20260825）：**
+  - **P-01（阻塞）5xx 不重试：** `_health_request()` 此前对任何 `HTTPError` 直接 raise、不重试——OpenCode Zen gateway 经 Cloudflare 保护偶发瞬态 503（managed challenge/源站抖动），tk() 单次探测即判 `S_U`，健康凭证被 cron 每 2h 反复误标不可用。现对 `500 <= code < 600` 指数退避重试（与 `request_with_retry` 对齐），429/其它 4xx 仍交 tk() 分支判定。
+  - **P-03 5xx 无 CF 识别：** 5xx 分支现在读取 body 并识别 `cloudflare` / `attention required` / `ray id` → 视为 WAF 瞬态返回 `S_A`，与 403/1010 处置对称（此前 CF 403 被原谅为 ✅ 而 CF 503 挑战被罚 ⚠️）。
+  - **P-04 403 CF 识别过窄：** 403 分支从仅认 `error code: 1010` 扩展为 +`cloudflare`/`attention required`/`ray id` 宽匹配，其余 CF 403 不再误判 ❌ 无效。
+  - **P-05 死代码：** 删除 tk() 成功路径不可达的 429/401/403 分支（`_health_request` 仅在 2xx 返回），保留防御性 fallback。
+  - **P-06 备注 text：** 5xx `root_cause` 对齐为 `HTTP {code}: 服务暂不可用`。
+  - **P-08 OpenCode 超时：** `_PROVIDER_TIMEOUT_OVERRIDE` 增加 `OPENCODE: 25`；`_health_timeout()` 增加 `opencode.ai` host 推断分支（默认 15s 易超时误判，同表 recvrBIe8k9SYD "read timed out" 同型）。
+  - **P-09 卫生：** 删除与运行时不一致的游离副本 `scripts/installed_*.py`。
+  - P-02/P-07 经方案判定无需改代码（F-P-01 已覆盖 / 属运行时数据问题）。
+  - **验证：** py_compile 通过；pytest 5/5；codex 只读复审 P-01~P-09 逐条通过且运行时副本 SHA-256 一致；修复后实测 `tk()=200 ✅ 正常`；全量 sync 后飞书 recvsVWXyJlSVZ 恢复 🔄使用中/验证通过。
+- **并入 2026-08-24 三个未入档提交：** acf7d08（OpenCode 候选排序 + 1010 探测处理）、46de9ad（运行时 UA 持久化 `default_headers.User-Agent` + `mark_runtime_active`）、bf166e7（Agent 标记回退名改 `Hermes({host})`）。
+
+### v7.25.0 (2026-08-23)
+
+- Step1 overreach fixes baseline（用户授权，8fcdd90）：Zen gateway UA、balance/invalid 分类、Anthropic endpoint detect + tests 补全（`test_sync_credential_pool.py`、`test_claude_credential_proxy.py`）。此版本未及时更新本档，此处补记。
 
 ### v7.24.0 (2026-08-21)
 

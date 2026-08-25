@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""凭证池同步脚本 v7.24.0 — 含连通性验证、状态回写和安全配置加载。"""
+"""凭证池同步脚本 v7.26.0 — 含连通性验证、状态回写和安全配置加载。"""
 import argparse, json, os, sys, urllib.request, urllib.error, time, subprocess, re, msvcrt
 import random
 import uuid
@@ -27,7 +27,7 @@ from pathlib import Path
 # 健康检查默认超时（秒）。原硬编码 8s 在跨境/高延迟 Provider 上易误判超时。
 HEALTH_CHECK_TIMEOUT = 15
 # 部分 Provider 首字节延迟较高，需要更长的健康检查超时。
-_PROVIDER_TIMEOUT_OVERRIDE = {"MINIMAX": 25, "XIAOMI": 25}
+_PROVIDER_TIMEOUT_OVERRIDE = {"MINIMAX": 25, "XIAOMI": 25, "OPENCODE": 25}
 # OpenCode's Zen gateway is protected by Cloudflare and rejects urllib's
 # default user agent.  Keep the health probe aligned with the local proxy.
 UPSTREAM_USER_AGENT = (
@@ -61,16 +61,20 @@ def request_with_retry(req, timeout=HEALTH_CHECK_TIMEOUT, max_retries=2):
 def _health_request(request, timeout, max_retries=2):
     """轻量重试的健康探测请求。
 
-    仅对连接级异常（URLError/超时）退避重试；HTTP 状态码原样抛出，交由
-    ``tk()`` 的分支判定，避免把端点不存在的 404 与网络抖动混淆。
+    对连接级异常（URLError/超时）以及 HTTP 5xx（服务暂不可用）退避重试；
+    其余 HTTP 状态码原样抛出，交由 ``tk()`` 的分支判定，避免把端点不存在
+    的 404 与网络抖动混淆。429（限流）与其它 4xx 不在此重试——429 由
+    ``tk()`` 专门处理，4xx 通常意味着端点/凭据问题，重试无益。
     成功时返回 (code, body)。
     """
     for i in range(max_retries):
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 return response.getcode(), response.read()
-        except urllib.error.HTTPError:
-            # HTTP 状态码原样抛出，由 tk() 分支判定，不在此重试。
+        except urllib.error.HTTPError as exc:
+            if 500 <= exc.code < 600 and i < max_retries - 1:
+                time.sleep(2 ** i * (0.5 + random.random() * 0.5))
+                continue
             raise
         except (urllib.error.URLError, OSError):
             if i == max_retries - 1:
@@ -373,6 +377,8 @@ def _health_timeout(base_url, provider=None):
     host = (urlparse(str(base_url or "")).hostname or "").lower()
     if "minimax" in host or "xiaomi" in host:
         return _PROVIDER_TIMEOUT_OVERRIDE["MINIMAX"]
+    if "opencode.ai" in host:
+        return _PROVIDER_TIMEOUT_OVERRIDE["OPENCODE"]
     return HEALTH_CHECK_TIMEOUT
 
 
@@ -498,13 +504,8 @@ def tk(p, ak, bu, m):
                 except Exception:
                     pass
                 return True, S_A, None, endpoint.rstrip("/")
-            if code == 429:
-                return False, S_R, "HTTP 429: rate limited", endpoint.rstrip("/")
-            if code in (401, 403):
-                body_l = (body or b"").lower()
-                if code == 403 and b"error code: 1010" in body_l:
-                    return True, S_A, "HTTP 403: Cloudflare/WAF probe blocked", endpoint.rstrip("/")
-                return False, S_I, f"HTTP {code}: Key invalid", endpoint.rstrip("/")
+            # _health_request 仅在 2xx 时返回 (code, body)；429/401/403 由
+            # 下方 except urllib.error.HTTPError 分支统一处理，此处无死分支。
             # 非 2xx 但未抛 HTTPError 的罕见情况，按服务暂不可用处理。
             root_cause = root_cause or f"HTTP {code}"
             last_endpoint = endpoint.rstrip("/")
@@ -522,7 +523,12 @@ def tk(p, ak, bu, m):
                     body_l = (exc.read() or b"").lower()
                 except Exception:
                     body_l = b""
-                if exc.code == 403 and b"error code: 1010" in body_l:
+                if exc.code == 403 and (
+                    b"error code: 1010" in body_l
+                    or b"cloudflare" in body_l
+                    or b"attention required" in body_l
+                    or b"ray id" in body_l
+                ):
                     return True, S_A, "HTTP 403: Cloudflare/WAF probe blocked", endpoint.rstrip("/")
                 # 非 Anthropic/longcat 的 /messages 端点返回 401/403 属于端点不匹配，
                 # 直接跳过并保留更早的错误信息（如 404 模型不存在）
@@ -553,7 +559,13 @@ def tk(p, ak, bu, m):
                 last_status = S_U
                 continue
             # 5xx：服务暂不可用，记录真正失败的端点与首因。
-            root_cause = root_cause or f"HTTP {exc.code}"
+            try:
+                _body_l = (exc.read() or b"").lower()
+            except Exception:
+                _body_l = b""
+            if b"cloudflare" in _body_l or b"attention required" in _body_l or b"ray id" in _body_l:
+                return True, S_A, f"HTTP {exc.code}: Cloudflare/WAF probe blocked", endpoint.rstrip("/")
+            root_cause = root_cause or f"HTTP {exc.code}: 服务暂不可用"
             last_endpoint = endpoint.rstrip("/")
             last_error = f"HTTP {exc.code}: 服务暂不可用"
             last_status = S_U
@@ -1149,7 +1161,7 @@ def _read_existing_auth():
 
 
 def _sync_unlocked(skip_health_rotate=False):
-    print("="*50); print("凭证池同步 v7.24.0"); print("="*50)
+    print("="*50); print("凭证池同步 v7.26.0"); print("="*50)
     tok = gt()
     rs = gr(tok); print(f"\n📋 飞书: {len(rs)} 条")
     pending_updates = []
