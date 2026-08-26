@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Claude Code credential-pool proxy v7.26.0.
+"""Claude Code credential-pool proxy v7.27.0.
 
 The proxy keeps one stable local endpoint for Claude Code.  It reads its own
 Feishu Bitable (never Hermes' table) and retries a request with the next
@@ -50,6 +50,8 @@ CLAUDE_MODEL_KEYWORDS = ("claude", "sonnet", "opus", "haiku", "fable", "mythos",
 CLAUDE_AGENT_NAME = f"Claude Code({socket.gethostname()})"  # P-07: 标注主机名，区分多台机器的"使用中"标记
 CLAUDE_LEGACY_AGENT_NAME = "Claude Code"  # P-07 前本代理写入的旧格式标记（无主机名），迁移时作为自身遗留剥离
 CLAUDE_IN_USE_STATUS = f"🔄 {CLAUDE_AGENT_NAME}使用中"
+# 代理写入的失败态：必须覆盖 active 行上的"使用中"标记，不能被子 is_active 守卫吞掉
+FAILURE_STATUSES = {"⛔ 限流", "⚠️ 额度耗尽", "❌ 无效", "❌ Claude 不兼容", "⚠️ 不可用"}
 UPSTREAM_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 CONFIG_PATH = Path(os.getenv("LOCALAPPDATA", str(Path.home() / "AppData/Local"))) / "ClaudeCodeCredentialPool" / "config.json"
 
@@ -225,7 +227,7 @@ class CredentialPool:
         self._known_status: dict[CredentialIdentity, str] = {}
         self._known_note: dict[CredentialIdentity, str] = {}
         self._known_incomplete: set[str] = set()
-        self._pending_status: dict[str, tuple[CredentialIdentity, str]] = {}
+        self._pending_status: dict[str, tuple[CredentialIdentity, str, str]] = {}
         self._record_identities: dict[str, CredentialIdentity] = {}
         self._bad: set[CredentialIdentity] = set()
         self._index = 0
@@ -300,17 +302,18 @@ class CredentialPool:
             credentials.append(credential)
         credentials.sort(key=lambda item: item.priority)
         self._migrate_state_keys(parsed_identities)
+        self._replay_pending_failures(credentials)
         healthy = self._health_filter(credentials)
         if not healthy:
             raise RuntimeError("No healthy credentials in the Claude Code Feishu table")
-        by_tier = self._group_by_tier(healthy)
         with self._lock:
             previous = self._credentials[self._index] if self._credentials else None
             previous_record_id = previous.record_id if previous else ""
             pending_ids = self._pending_identities()
-            # selectable_by_tier 从 healthy（已探活通过）派生，再过滤掉
-            # _bad 与 pending identity，保证选出的档在 by_tier 中真实存在；
-            # 防止“可选档指向未探活通过的全集”而触发 KeyError。
+            # F-P3(Round2)：运行候选（_by_tier/_credentials）只来自
+            # selectable_by_tier——已过滤 _bad 与 pending identity，保证坏行
+            # 不再作为 active 或轮转候选；完整 healthy 仅用于本轮探活结果和
+            # dashboard 展示。
             selectable_by_tier = self._group_by_tier([
                 c for c in healthy
                 if credential_identity(c) not in self._bad
@@ -319,16 +322,13 @@ class CredentialPool:
             selectable_tier = self._select_active_tier(selectable_by_tier, set())
             if selectable_tier < 0:
                 raise RuntimeError("No selectable credentials in the Claude Code Feishu table")
-            current_tier_has_usable = self._active_tier in by_tier and any(
-                credential_identity(c) not in self._bad and credential_identity(c) not in pending_ids
-                for c in by_tier[self._active_tier]
-            )
+            current_tier_has_usable = self._active_tier in selectable_by_tier
             active_tier = self._active_tier if current_tier_has_usable else selectable_tier
-            self._by_tier = by_tier
+            self._by_tier = selectable_by_tier
             self._active_tier = active_tier
             self._incomplete_records = incomplete_records
             current_identity = credential_identity(self._credentials[self._index]) if self._credentials else None
-            self._credentials = list(by_tier[active_tier])
+            self._credentials = list(selectable_by_tier[active_tier])
             self._index = next(
                 (i for i, item in enumerate(self._credentials) if item.record_id == previous_record_id),
                 next(
@@ -338,9 +338,18 @@ class CredentialPool:
             )
             active = self._credentials[self._index]
             self._active_record_id = active.record_id
-            need_move = previous is not None and credential_identity(previous) != credential_identity(active)
+            # F-P2(Round2)：删除后重建场景（r1 → r2，凭证内容不变）只换了
+            # record_id，也必须迁移"使用中"标记到新行；identity 变化条件保留，
+            # 避免同一行改 Key/URL/模型后丢失原有刷新行为。相同 identity 的
+            # _clear_previous_in_use() 仍直接返回，不会对已消失的 r1 发 PUT。
+            need_move = previous is not None and (
+                previous.record_id != active.record_id
+                or credential_identity(previous) != credential_identity(active)
+            )
         if need_move:
             self._move_active_in_use(previous, active, "定时刷新切换成功")
+        elif previous is None:
+            self._move_active_in_use(None, active, "本机代理已连接")
         self._sync_dashboard(healthy, active)
         self._mark_incomplete_records(incomplete_records)
         return list(healthy)
@@ -361,7 +370,7 @@ class CredentialPool:
 
     def _pending_identities(self) -> set[CredentialIdentity]:
         """Return the identities whose failed status is pending a Feishu write."""
-        return {identity for identity, _ in self._pending_status.values()}
+        return {identity for identity, _, _ in self._pending_status.values()}
 
     def _migrate_state_keys(self, current: dict[str, CredentialIdentity]) -> None:
         """Move per-record identity state when the row's API key/URL/model changes.
@@ -399,8 +408,28 @@ class CredentialPool:
             for record_id, identity in current.items():
                 pending = self._pending_status.get(record_id)
                 if pending:
-                    _, status = pending
-                    self._pending_status[record_id] = (identity, status)
+                    _, status, note = pending
+                    self._pending_status[record_id] = (identity, status, note)
+
+    def _replay_pending_failures(self, credentials: list[Credential]) -> None:
+        """F-P3(Round2)：按 record_id 重放上次飞书写失败的失败状态。
+
+        在 ``_migrate_state_keys`` 之后、``_health_filter`` 之前调用，使重放成功
+        后同一轮就能完成探活与恢复写。重放失败：pending 与 ``_bad`` 均保留；
+        重放成功（或实时状态已等于目标失败态）：只清 matching pending（由
+        ``_write_ui_state`` 完成），暂不清 ``_bad``，等探活恢复写成功后再清。
+        """
+        by_record_id = {credential.record_id: credential for credential in credentials}
+        with self._lock:
+            pending_items = list(self._pending_status.items())
+        for record_id, (identity, status, note) in pending_items:
+            credential = by_record_id.get(record_id)
+            if credential is None or credential_identity(credential) != identity:
+                continue
+            try:
+                self._write_ui_state(credential, status, note)
+            except Exception as error:
+                print(f"WARNING: unable to replay failure status: {error}", file=sys.stderr)
 
     def _health_filter(self, credentials: list[Credential]) -> list[Credential]:
         """Probe the API family this credential's model speaks; each probe uses
@@ -408,6 +437,7 @@ class CredentialPool:
         Healthy standby credentials are only re-probed every PROBE_INTERVAL_HEALTHY
         seconds so the pool does not burn quota on credentials that are not used."""
         healthy: list[Credential] = []
+        recoveries: list[tuple[Credential, str]] = []
         now = time.time()
         to_probe: list[Credential] = []
         stable_order = {credential.record_id: index for index, credential in enumerate(credentials)}
@@ -469,7 +499,15 @@ class CredentialPool:
                 if 200 <= status_code < 300:
                     self._consecutive_failures.pop(identity, None)
                     self._consecutive_successes[identity] = self._consecutive_successes.get(identity, 0) + 1
-                    if self._consecutive_successes[identity] >= PROBE_SUCCESS_TOLERANCE:
+                    if identity in self._bad:
+                        # F-P3(Round2)：恢复写闭环。只有恢复写真正落库后才清
+                        # _bad；恢复写失败则继续保持不可选。当前 active 行恢复
+                        # "使用中"标记，待命行恢复"✅ 正常"。
+                        if credential.record_id == self._active_record_id:
+                            recoveries.append((credential, CLAUDE_IN_USE_STATUS))
+                        else:
+                            recoveries.append((credential, "✅ 正常"))
+                    elif self._consecutive_successes[identity] >= PROBE_SUCCESS_TOLERANCE:
                         cached_status = self._known_status.get(identity, "")
                         if not is_in_use_by_agent(cached_status, CLAUDE_AGENT_NAME):
                             ui_updates.append((credential, "✅ 正常", "Claude Code 凭证池待命（探活通过）"))
@@ -497,6 +535,19 @@ class CredentialPool:
                 if self._consecutive_failures[identity] < PROBE_FAIL_TOLERANCE:
                     continue
                 ui_updates.append((credential, display_status, note))
+        # F-P3(Round2)：恢复写成功才清 _bad，失败则打印告警并继续保持不可选，
+        # 等待下一个符合间隔的探活周期重试。
+        for credential, status in recoveries:
+            try:
+                if status == CLAUDE_IN_USE_STATUS:
+                    self._write_active_in_use(credential, "探活恢复")
+                else:
+                    self._write_ui_state(credential, status, "Claude Code 凭证池待命（探活通过）")
+            except Exception as error:
+                print(f"WARNING: unable to write recovery state: {error}", file=sys.stderr)
+            else:
+                with self._lock:
+                    self._bad.discard(credential_identity(credential))
         # Do not acquire _ui_lock while holding _lock: ownership moves use the
         # opposite, _ui_lock -> _lock order to make their check-and-write atomic.
         for credential, status, note in ui_updates:
@@ -535,7 +586,7 @@ class CredentialPool:
                 # Only an ownership move is allowed to remove that marker.
                 with self._lock:
                     is_active = credential.record_id == self._active_record_id
-                if is_active and (
+                if status not in FAILURE_STATUSES and is_active and (
                     is_in_use_by_agent(current_status, CLAUDE_AGENT_NAME)
                     or is_in_use_by_agent(current_status, CLAUDE_LEGACY_AGENT_NAME)
                 ):
@@ -551,8 +602,19 @@ class CredentialPool:
             with self._lock:
                 cached_status = self._known_status.get(identity, "")
                 cached_note = self._known_note.get(identity, "")
-                if cached_status == target_status and cached_note == note[:300]:
-                    self._pending_status.pop(credential.record_id, None)
+                # F-P3(Round2)：缓存命中还必须与刚读取的实时状态一致，实时不符
+                # 必须 PUT；且只有本次写入本身就是该行的失败 pending（identity
+                # 与目标状态都匹配）时才允许消费它——普通 active/dashboard 写
+                # 不得误清失败 pending。
+                pending = self._pending_status.get(credential.record_id)
+                pending_matches_write = pending is not None and pending[0] == identity and pending[1] == status
+                if (
+                    cached_status == target_status
+                    and cached_note == note[:300]
+                    and current_status == target_status
+                ):
+                    if pending is None or pending_matches_write:
+                        self._pending_status.pop(credential.record_id, None)
                     return
             fields = {
                 FIELD_ALIASES["status"][0]: target_status,
@@ -625,6 +687,9 @@ class CredentialPool:
                 if credential.record_id == active.record_id:
                     continue
                 identity = credential_identity(credential)
+                with self._lock:
+                    if identity in self._bad:
+                        continue
                 cached = self._known_status.get(identity)
                 if cached and cached.startswith("✅"):
                     continue
@@ -645,7 +710,9 @@ class CredentialPool:
             if record_id in self._known_incomplete:
                 continue
             try:
-                credential = Credential(record_id, "", "", "", 9, label)
+                # 每条不完整记录用 record_id 构造唯一 identity，避免共享空 identity 导致
+                # 去重只写第一条（P6）。
+                credential = Credential(record_id, "", "", f"__incomplete__:{record_id}", 9, label)
                 self._write_ui_state(
                     credential,
                     "⚪ 未配置",
@@ -841,6 +908,8 @@ class CredentialPool:
         with self._lock:
             if identity in self._bad:
                 return
+            if self._known_status.get(identity, "") in FAILURE_STATUSES:
+                return
         try:
             self._write_ui_state(previous, "✅ 正常", "Claude Code 凭证池待命")
         except Exception as error:
@@ -879,14 +948,18 @@ class CredentialPool:
         with self._lock:
             self._bad.add(identity)
         display_status = "⛔ 限流" if status == 429 else "⚠️ 额度耗尽"
+        note = f"HTTP {status}；{reason[:160]}"
         try:
-            self._write_ui_state(credential, display_status, f"HTTP {status}；{reason[:160]}")
+            self._write_ui_state(credential, display_status, note)
         except Exception as error:
             print(f"WARNING: unable to mark failed credential: {error}", file=sys.stderr)
             # 飞书写失败时，把待写失败状态记到 pending，避免下轮 refresh 把
             # _bad 误清除（_known_status 仍是旧的"✅ 正常"）。
+            # F-P3(Round2)：pending 同时保存 status 与 note，供 refresh 开头
+            # 按 record_id 重放，恢复"失败态落库 → 探活 → 恢复写 → 清 _bad"
+            # 的完整闭环。
             with self._lock:
-                self._pending_status[credential.record_id] = (identity, display_status)
+                self._pending_status[credential.record_id] = (identity, display_status, note)
                 self._last_probe[identity] = time.time()
 
 

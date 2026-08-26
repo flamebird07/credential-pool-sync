@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Reconcile Feishu credential status with the active Hermes model v7.26.0。"""
+"""Reconcile Feishu credential status with the active Hermes model.
+注意：本脚本只操作 Hermes 主凭证池表（FEISHU_BITABLE_*）。
+Claude Code 独立凭证池表（CLAUDE_POOL_FEISHU_*）由
+claude_credential_proxy.py 与 disable_claude_credential_pool.py 负责，
+本脚本不触碰。
+"""
 
 import os
 import sys

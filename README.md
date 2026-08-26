@@ -44,7 +44,9 @@ python scripts/sync_credential_pool.py --skip-health-rotate
 # 切换到下一个健康凭证
 python scripts/switch_next.py
 
-# 修复飞书状态或 Provider 展示字段
+# 修复飞书状态或 Provider 展示字段（仅操作 Hermes 主凭证池表；
+# Claude Code 独立凭证池表由 claude_credential_proxy.py 与
+# disable_claude_credential_pool.py 负责，本脚本不触碰）
 python scripts/cleanup_feishu_status.py
 python scripts/cleanup_feishu_status.py --repair-provider
 ```
@@ -80,4 +82,4 @@ python scripts/setup.py --bitable-app-token app_xxx
 
 若该多维表格没有名为 `凭证池` 的数据表，技能会新建该表并补齐标准字段。它会在飞书中提示用户填写 API Key、Base URL 和模型；只有至少一条凭证通过健康检查后，才会启用定时同步和 Gateway 启动钩子。权限、表格或有效凭证不满足时，部署以未激活状态退出，不会让 Hermes 因空凭证池进入自动运转。
 
-当前版本：v7.26.0。
+当前版本：v7.27.0。

@@ -17,7 +17,11 @@ from pathlib import Path
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-from claude_credential_proxy import CONFIG_PATH, FEISHU_API, feishu_token, hermes_config
+from claude_credential_proxy import (
+    _agents, _status_remove,
+    CLAUDE_AGENT_NAME, CLAUDE_LEGACY_AGENT_NAME, is_in_use_by_agent,
+    CONFIG_PATH, FEISHU_API, feishu_token, hermes_config,
+)
 
 DEFAULT_PORT = int(os.getenv("CLAUDE_POOL_PROXY_PORT", "21435"))
 # Statuses written by the proxy; anything else is left untouched.
@@ -25,6 +29,14 @@ PROXY_STATUSES = {
     "🔄 Claude Code 使用中", "⚠️ 额度耗尽", "⛔ 限流", "❌ 无效",
     "❌ Claude 不兼容", "⚠️ 不可用", "⚪ 未配置", "✅ 正常",
 }
+
+
+def _is_proxy_status(status: str) -> bool:
+    return (
+        status in PROXY_STATUSES
+        or is_in_use_by_agent(status, CLAUDE_AGENT_NAME)
+        or is_in_use_by_agent(status, CLAUDE_LEGACY_AGENT_NAME)
+    )
 
 
 def bitable(token: str, path: str, method: str = "GET", payload: dict | None = None) -> dict:
@@ -113,11 +125,19 @@ def reset_table_statuses(app_token: str, table_id: str) -> None:
             continue
         fields = record.get("fields") or {}
         status = str(fields.get("状态", "")).strip()
-        if status not in PROXY_STATUSES:
+        if not _is_proxy_status(status):
             continue
-        payload = {"fields": {"状态": "⚪ 空闲", "备注": "Claude Code 代理已停用"}}
+        # F-P5(Round2)：复用代理的 _status_remove/_agents 依次剥离本机新格式
+        # 与旧格式标记。剥离后仍有 Hermes / 他机 Claude 标记：只回写剩余组合
+        # 状态、不写备注，避免覆盖共享行信息；没有任何 Agent 了才写"⚪ 空闲"
+        # 并沿用原备注。"重置为空闲"的计数只统计最终确实落为空闲的行。
+        remaining = _status_remove(_status_remove(status, CLAUDE_AGENT_NAME), CLAUDE_LEGACY_AGENT_NAME)
+        if _agents(remaining):
+            payload = {"fields": {"状态": remaining}}
+        else:
+            payload = {"fields": {"状态": "⚪ 空闲", "备注": "Claude Code 代理已停用"}}
+            reset += 1
         bitable(token, f"/apps/{app}/tables/{table}/records/{quote(record_id, safe='')}", "PUT", payload)
-        reset += 1
     print(f"已将 {reset} 条凭证状态重置为「⚪ 空闲」。")
 
 

@@ -2,7 +2,7 @@
 ---
 name: credential-pool-sync
 description: "Synchronize, health-check, rotate, and reconcile credentials stored in Feishu Bitable for Hermes and Claude Code. Use when enabling the Claude Code credential pool, switching exhausted credentials, or managing Feishu credential-pool health."
-version: 7.26.0
+version: 7.27.0
 author: Hermes Agent
 platforms: [windows]
 metadata:
@@ -11,7 +11,7 @@ metadata:
     related_skills: [feishu-bitable, hermes-agent]
 ---
 
-# Credential Pool Sync v7.26.0
+# Credential Pool Sync v7.27.0
 
 This skill synchronizes API credentials from Feishu into Hermes `auth.json`, rotates the active model in `config.yaml`, and reconciles Feishu health/in-use status. The installed skill directory is canonical at:
 
@@ -433,6 +433,19 @@ credential-pool-sync/
 ```
 
 ## Version history
+
+### v7.27.0 (2026-08-26)
+
+- **四步法修复 Claude 凭证池飞书"使用中"标记错误与优先级显示失真（P1~P7 + R2，claude-inuse-marker-20260826）：**
+  - **P1（核心）：** `_write_ui_state` 的 active 守卫吞掉失败态写入 + `_clear_previous_in_use` 因 `_bad` 提前返回 → 额度/限流切换后旧凭证"使用中"残留、与新凭证双"使用中"。新增 `FAILURE_STATUSES`，失败态写穿 active 守卫。
+  - **P2：** `refresh()` 首启不写 active 标记（`previous is None` 恒跳过）→ 补写"本机代理已连接"。R2 追加：迁移条件加入 record_id 变化（删除重建同凭证行也迁移标记）。
+  - **P3：** `_bad` 无恢复机制且坏行最终被回写 ✅ 正常。R2 闭环：pending 三元组 `(identity,status,note)` + `_replay_pending_failures()` 重放失败态；探活成功先恢复写、写成功才清 `_bad`；缓存命中需实时状态一致且仅消费匹配 pending。
+  - **P4：** 健康检查路径的活跃行失败态被吞后覆写 ✅ —— 随 P1 写穿与 clear 跳过失败态一并修复。
+  - **P5：** disable 脚本不识别主机名格式"使用中"。R2：只剥离本机 Claude 标记并保留行内 Hermes/他机组合状态；无任何 Agent 才落 ⚪ 空闲。
+  - **P6：** 多条未配置记录共享空 identity 只写第一条 → 按 record_id 构造唯一 identity。
+  - **P7：** `cleanup_feishu_status.py` 定位澄清为仅操作 Hermes 主表（docstring/README，无功能改动）。
+  - **优先级失真说明（用户观察"未按优先级切换"）：** 旧版 refresh 提交全量 by_tier（含 _bad/pending 行）为运行候选，坏掉的高优先行每轮刷新被重选、反复失败再切——R2 后候选全部来自 selectable_by_tier，表格轮转顺序与优先级一致。
+  - **验证：** 四步法两轮闭环（R1 codex/gpt-5.6-luna 复审需调整 P2/P3/P5 → R2 opencode-sub 复审通过）；pytest **34 passed**；运行副本 SHA-256 一致后重启代理生效。
 
 ### v7.26.0 (2026-08-25)
 
