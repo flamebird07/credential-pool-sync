@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""切换到下一个可用凭证 v7.27.0。"""
+"""切换到下一个可用凭证 v7.28.0。"""
 import argparse, json, os, sys, urllib.request, urllib.error, time, subprocess, re, msvcrt, random
 import uuid
 
@@ -135,7 +135,9 @@ def us(t, rid, s=None, note=None):
 
     if not f:
         return
-    request_with_retry(urllib.request.Request(f"https://open.feishu.cn/open-apis/bitable/v1/apps/{base_token}/tables/{table_id}/records/{rid}", data=json.dumps({"fields": f}).encode(), headers=h, method="PUT"), timeout=10)
+    resp = request_with_retry(urllib.request.Request(f"https://open.feishu.cn/open-apis/bitable/v1/apps/{base_token}/tables/{table_id}/records/{rid}", data=json.dumps({"fields": f}).encode(), headers=h, method="PUT"), timeout=10)
+    if isinstance(resp, dict) and resp.get("code") not in (None, 0):
+        raise RuntimeError(f"Feishu update rejected for record {rid}: code={resp.get('code')} msg={resp.get('msg')}")
 
 _UNSET = object()
 
@@ -160,12 +162,17 @@ def run_sync(full=False):
 
     A rotation must fail closed when the local cache cannot be refreshed from
     Feishu; continuing would permit a stale credential to be selected.
+    Pass ``--skip-health-rotate`` so the sync subprocess does not auto-rotate
+    the main model mid-switch; auto-rotation is owned by ``switch_next.py``.
     """
     if full:
         import subprocess
         try:
             sync_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sync_credential_pool.py")
-            result = subprocess.run([sys.executable, sync_script], capture_output=True, text=True, timeout=240, encoding="utf-8", errors="replace")
+            result = subprocess.run(
+                [sys.executable, sync_script, "--skip-health-rotate"],
+                capture_output=True, text=True, timeout=240, encoding="utf-8", errors="replace",
+            )
             if result.returncode != 0:
                 detail = (result.stderr or result.stdout or "unknown error").strip()
                 raise RuntimeError(f"Full Feishu sync failed; switch cancelled: {detail[:500]}")
@@ -224,10 +231,13 @@ def first_healthy(records, current, token=None):
     old_record = None
     current_identity = identity(current) if current else None
     if current_identity:
-        for record in records:
-            if identity(record) == current_identity:
-                old_record = record
-                break
+        matches = [record for record in records if identity(record) == current_identity]
+        if len(matches) > 1:
+            raise RuntimeError(
+                f"Current credential matches {len(matches)} Feishu records; refusing to switch"
+            )
+        if matches:
+            old_record = matches[0]
 
     # 收窄到 active 档（优先级最高且存在有效凭证的档），只在此档内选候选
     by_tier = group_by_priority(records)
@@ -266,9 +276,14 @@ def first_healthy(records, current, token=None):
         is_valid, status, error, _used_url = result
         if is_valid:
             target = record.copy()
-            if old_record:
-                target["old_record_id"] = old_record.get("record_id")
-                target["old_status"] = old_record.get("status", "")
+            # 旧凭证身份必须能在飞书定位到具体记录，否则无法回写其状态：
+            # 缺少 record_id 即 fail-closed，禁止继续切换。
+            if not old_record or not old_record.get("record_id"):
+                raise RuntimeError(
+                    "Cannot locate current credential in Feishu records; refusing to switch"
+                )
+            target["old_record_id"] = old_record.get("record_id")
+            target["old_status"] = old_record.get("status", "")
             return target
         record_id = record.get("record_id")
         if token and record_id:
@@ -280,10 +295,17 @@ def first_healthy(records, current, token=None):
     return None
 
 def ordered_candidates(records, current):
-    """按优先级排序候选记录，当前记录排在最后"""
+    """按 (priority, label, record_id) 稳定排序后轮转，当前记录排除在外。
+
+    同档内不再依赖飞书物理行序：先按稳定键排序，再从当前记录之后轮转，
+    保证"切换下一个"的结果确定且可复现。"""
     current_identity = identity(current) if current else None
-    index = next((i for i, record in enumerate(records) if current_identity is not None and identity(record) == current_identity), None)
-    ordered = records if index is None else records[index + 1:] + records[:index + 1]
+    ranked = sorted(
+        records,
+        key=lambda r: (r.get("priority", 9), str(r.get("label") or ""), str(r.get("record_id") or "")),
+    )
+    index = next((i for i, record in enumerate(ranked) if current_identity is not None and identity(record) == current_identity), None)
+    ordered = ranked if index is None else ranked[index + 1:] + ranked[:index + 1]
     return [record for record in ordered if current_identity is None or identity(record) != current_identity]
 
 
@@ -313,14 +335,13 @@ def locked_path(target, timeout=10):
             lock_file.seek(0)
             msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
 
-def rotate_once(records, rotation_lock):
-    """Read, select, health-check, and write while holding the rotation lock."""
-    with locked_path(rotation_lock):
+def rotate_once(records, rotation_lock, lock_timeout=120):
+    """Read and select the next healthy credential while holding the workflow lock."""
+    with locked_path(rotation_lock, timeout=lock_timeout):
         current = get_current_model_config()
         health_token = gt()
         target = first_healthy(records, current, health_token)
-        path = update_runtime_main_model(target) if target is not None else None
-    return target, path
+    return target, None
 
 def main():
     parser = argparse.ArgumentParser(description="切换到下一个可用凭证")
@@ -328,16 +349,16 @@ def main():
     args = parser.parse_args()
 
     try:
-        rotation_lock = Path(__file__).with_name(".rotation")
+        rotation_lock = Path(__file__).resolve().parent / "credential-pool-sync.workflow.lock"
         records = read_auth_records() if args.skip_sync else run_sync(full=True)
-        target, path = rotate_once(records, rotation_lock)
+        target, _ = rotate_once(records, rotation_lock)
         if target is not None and target.get("noop"):
             print("当前已是最优凭证，无需切换")
             return 0
         if target is None:
             print("没有可用候选，执行完整同步后再试一次...")
             records = run_sync(full=True)
-            target, path = rotate_once(records, rotation_lock)
+            target, _ = rotate_once(records, rotation_lock)
         if target is None:
             print("ERROR: 所有候选凭证均不可用", file=sys.stderr)
             return 1
@@ -345,6 +366,44 @@ def main():
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
+    # 回写飞书 + 提交 config 在同一把工作流锁内构成单事务；任何必要回写无法
+    # 完成（record_id 缺失、目标/旧记录已从飞书消失、飞书拒绝写入）都在写
+    # config.yaml 之前失败关闭并返回非 0。
+    try:
+        with locked_path(rotation_lock, timeout=120):
+            token = gt()
+            agent_name = get_agent_name()
+            feishu_records = gr(token)
+            if not target.get("record_id"):
+                raise RuntimeError("Target credential has no Feishu record_id; refusing to switch")
+            new_r = next((r for r in feishu_records if r["record_id"] == target["record_id"]), None)
+            if not new_r:
+                raise RuntimeError(f"Target record {target['record_id']} no longer exists in Feishu; refusing to switch")
+            current_status = new_r.get("fields", {}).get("状态", "")
+            new_status = status_add(current_status, agent_name)
+            us(token, target["record_id"], new_status, note="验证通过")
+            if not target.get("old_record_id"):
+                raise RuntimeError("Target has no old_record_id; refusing to switch")
+            old_r = next((r for r in feishu_records if r["record_id"] == target["old_record_id"]), None)
+            if not old_r:
+                raise RuntimeError(f"Old record {target['old_record_id']} no longer exists in Feishu; refusing to switch")
+            old_fields = old_r.get("fields", {})
+            old_status = old_fields.get("状态", "")
+            old_note = str(old_fields.get("备注", "") or "").strip()
+            if not old_note:
+                old_status_val = target.get("old_status", "")
+                if S_R in old_status_val or "限流" in old_status_val or "额度" in old_status_val:
+                    old_note = "额度已用完"
+                elif S_I in old_status_val or "无效" in old_status_val:
+                    old_note = "Key 无效"
+                else:
+                    old_note = "待命"
+            new_status = status_remove(old_status, agent_name)
+            us(token, target["old_record_id"], new_status, note=old_note)
+            path = update_runtime_main_model(target)
+    except Exception as exc:
+        print(f"ERROR: 切换事务未完成，config.yaml 未变更: {exc}", file=sys.stderr)
+        return 2
     print(f"默认配置已切换: {target.get('label') or target['model']}")
     print(f"主模型配置已更新: {path}")
     print(
@@ -352,49 +411,6 @@ def main():
         "当前正在生成的回复仍使用切换前的运行时；若其中出现 fallback 通知，"
         "该通知描述的是旧运行时，不代表本次配置切换失败。"
     )
-
-    # 回写飞书状态和备注
-    if target.get("record_id"):
-        try:
-            token = gt()
-            agent_name = get_agent_name()
-            feishu_records = gr(token)
-            new_r = next(
-                (r for r in feishu_records if r["record_id"] == target["record_id"]),
-                None,
-            )
-            if new_r:
-                current_status = new_r.get("fields", {}).get("状态", "")
-                new_status = status_add(current_status, agent_name)
-                us(token, target["record_id"], new_status, note="验证通过")
-
-            if target.get("old_record_id"):
-                old_r = next(
-                    (r for r in feishu_records if r["record_id"] == target["old_record_id"]),
-                    None,
-                )
-                if old_r:
-                    old_fields = old_r.get("fields", {})
-                    old_status = old_fields.get("状态", "")
-                    old_note = str(old_fields.get("备注", "") or "").strip()
-                    if not old_note:
-                        old_status_val = target.get("old_status", "")
-                        if S_R in old_status_val or "限流" in old_status_val or "额度" in old_status_val:
-                            old_note = "额度已用完"
-                        elif S_I in old_status_val or "无效" in old_status_val:
-                            old_note = "Key 无效"
-                        else:
-                            old_note = "待命"
-                    new_status = status_remove(old_status, agent_name)
-                    us(token, target["old_record_id"], new_status, note=old_note)
-        except Exception as exc:
-            print(f"WARNING: 回写飞书状态失败: {exc}", file=sys.stderr)
-
-    try:
-        pass  # The switch is already complete; do not perform a second sync.
-    except Exception as exc:
-        print(f"WARNING: 切换后的完整同步失败: {exc}", file=sys.stderr)
-
     return 0
 
 if __name__ == "__main__":

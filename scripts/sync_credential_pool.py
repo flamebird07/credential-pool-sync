@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""凭证池同步脚本 v7.27.0 — 含连通性验证、状态回写和安全配置加载。"""
+"""凭证池同步脚本 v7.28.0 — 含连通性验证、状态回写和安全配置加载。"""
 import argparse, json, os, sys, urllib.request, urllib.error, time, subprocess, re, msvcrt
 import random
 import uuid
@@ -204,8 +204,8 @@ def get_agent_name():
     return mapping.get(hostname, f"Hermes({hostname})")
 
 def agents(s):
-    """从状态字符串提取 agent 名单。"""
-    match = re.fullmatch(r"🔄 (.+)使用中", s or "")
+    """从状态字符串提取 agent 名单；兼容带健康后缀的 "🔄 AgentB使用中 ⛔ 限流"。"""
+    match = re.search(r"^🔄 (.+?)使用中", s or "")
     return match.group(1).split("+") if match else []
 
 def status_add(s, name):
@@ -236,16 +236,22 @@ def reconcile_agent_status(current_status, agent_name, is_current, is_valid, pro
 
     - Valid + this Agent is on the active credential → add the Agent marker.
     - Valid + this Agent is not on the active credential → strip the Agent marker.
-    - Invalid → strip the Agent marker; if no Agent remains, fall back to the
-      bare health status so the user can still see 限流/不可用/无效。
+    - Invalid → strip the Agent marker; other Agents' markers (if any) are kept
+      with the fresh health status appended (e.g. "🔄 AgentB使用中 ⛔ 限流"),
+      so the health signal stays visible instead of being masked; if no Agent
+      remains, fall back to the bare health status.
     """
     base_status = health_status(is_valid, probe_status, error)
     if is_valid and is_current:
         merged = status_add(current_status, agent_name)
     else:
-        merged = status_remove(current_status, agent_name)
-        if not agents(merged):
+        remaining = [agent for agent in agents(current_status) if agent != agent_name]
+        if not remaining:
             merged = base_status
+        elif base_status == S_A:
+            merged = status_remove(current_status, agent_name)
+        else:
+            merged = f"🔄 {'+'.join(remaining)}使用中 {base_status}"
     return merged
 
 def gt():
@@ -284,7 +290,9 @@ def us(t, rid, s=None, note=None, provider=None, base_url=None):
         f["Base URL"] = base_url
     if not f:
         return
-    request_with_retry(urllib.request.Request(f"https://open.feishu.cn/open-apis/bitable/v1/apps/{base_token}/tables/{table_id}/records/{rid}", data=json.dumps({"fields": f}).encode(), headers=h, method="PUT"), timeout=10)
+    resp = request_with_retry(urllib.request.Request(f"https://open.feishu.cn/open-apis/bitable/v1/apps/{base_token}/tables/{table_id}/records/{rid}", data=json.dumps({"fields": f}).encode(), headers=h, method="PUT"), timeout=10)
+    if isinstance(resp, dict) and resp.get("code") not in (None, 0):
+        raise RuntimeError(f"Feishu update rejected for record {rid}: code={resp.get('code')} msg={resp.get('msg')}")
 
 def endpoint_candidates(base_url, provider=None):
     """Return protocol paths for exactly one configured credential route.
@@ -1109,8 +1117,12 @@ def collect_active_tier(records_by_tier, skip_health_rotate=False, *, current_id
             if s == S_R:
                 if not skip_health_rotate:
                     print(f"⛔ {s}")
-                    new_status = health_status(False, s, e)
-                    h_note = e or "额度已用完"
+                    # 必须经过 reconcile_agent_status() 以保留同一凭证上其他 Agent
+                    # 的使用中标记；限流不等于本 Agent 独占，禁止直接覆盖。
+                    new_status = reconcile_agent_status(
+                        normalised.get("status") or "", agent_name, is_current, False, s, e
+                    )
+                    h_note = e or "额度已用尽"
                     pending_updates.append((rid, new_status, h_note))
                 continue
             if iv:
@@ -1136,10 +1148,11 @@ def collect_active_tier(records_by_tier, skip_health_rotate=False, *, current_id
                 pending_updates.append((rid, new_status, h_note))
             if not skip_health_rotate:
                 time.sleep(0.3)
-        if valid_in_tier:
+        if valid_in_tier and active_tier is None:
+            # 记录首个含有效凭证的档，但不停下：必须继续跑低档并产生健康回写，
+            # 与 SKILL 中"完整同步检查全部凭证并回写"的描述一致。
             active_tier = tier
             active_valid_records = valid_in_tier
-            break
 
     return (active_tier, active_valid_records, health_results, pending_updates, healed_urls, url_updates)
 
@@ -1161,7 +1174,7 @@ def _read_existing_auth():
 
 
 def _sync_unlocked(skip_health_rotate=False):
-    print("="*50); print("凭证池同步 v7.27.0"); print("="*50)
+    print("="*50); print("凭证池同步 v7.28.0"); print("="*50)
     tok = gt()
     rs = gr(tok); print(f"\n📋 飞书: {len(rs)} 条")
     pending_updates = []
@@ -1324,7 +1337,16 @@ def _sync_unlocked(skip_health_rotate=False):
         identity(record.get("api_key", ""), record.get("base_url", ""), record.get("model", "")) == current_identity
         for record in output_records
     )
-    if not current_in_pool:
+    if not current_in_pool and skip_health_rotate:
+        # switch_next.py 以 --skip-health-rotate 触发本同步时，主模型切换的
+        # 所有权归 switch_next：子进程若在此自动切换，会与 switch_next 的
+        # 选择目标错位（P-03），必须跳过。
+        print(
+            'WARNING: 当前主模型不在最终有效凭证池中，'
+            '主模型切换由 switch_next.py 负责，本次同步跳过自动切换',
+            file=sys.stderr,
+        )
+    elif not current_in_pool:
         # 主模型切换候选只从 active 档选
         candidates = [
             record for record in output_records
@@ -1373,7 +1395,7 @@ def _sync_unlocked(skip_health_rotate=False):
 
 def sync(skip_health_rotate=False):
     """Run one synchronization workflow at a time."""
-    workflow_lock = Path(__file__).with_suffix(".workflow.lock")
+    workflow_lock = Path(__file__).resolve().parent / "credential-pool-sync.workflow.lock"
     with locked_path(workflow_lock, timeout=120):
         return _sync_unlocked(skip_health_rotate)
 
@@ -1410,8 +1432,15 @@ def mark_runtime_failure(failure_kind):
     rate_limited = failure_kind in {"rate_limit", "billing", "upstream_rate_limit"}
     status = S_R if rate_limited else S_U
     note = f"Hermes runtime failure: {failure_kind}"
+    agent_name = get_agent_name()
     for m in matches:
-        us(token, m["record_id"], status, note=note)
+        # 运行时失败必须经 reconcile_agent_status() 合成新状态：先读该记录当前
+        # 状态，保留同一凭证上其他 Agent 的使用中标记，同时让失败信号可见
+        # （如 "🔄 AgentB使用中 ⛔ 限流"）；禁止用裸健康状态直接覆盖。
+        new_status = reconcile_agent_status(
+            m["status"], agent_name, is_current=False, is_valid=False, probe_status=status
+        )
+        us(token, m["record_id"], new_status, note=note)
         print(f"Marked runtime failure for {m['label'] or m['model']}: {failure_kind}")
 
 
