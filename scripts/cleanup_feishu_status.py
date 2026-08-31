@@ -123,7 +123,8 @@ def cleanup_feishu_status():
 
     records_by_tier = group_by_priority(normalised_records)
     health_results: dict[tuple[str, str, str], tuple[bool, str, str | None, str]] = {}
-    checked: dict[tuple[str, str, str], tuple[dict, tuple[bool, str, str | None, str], str, str, str | None]] = {}
+    # 按 identity 严格分组，便于发现同一三元组下的多条记录（P-06：必须拒绝）
+    identity_to_records: dict[tuple[str, str, str], list[dict]] = {}
     for normalised in normalised_records:
         result = tk(
             normalised.get("provider", ""),
@@ -133,11 +134,32 @@ def cleanup_feishu_status():
         )
         key = pool_identity(normalised["api_key"], normalised["base_url"], normalised["model"])
         health_results[key] = result
+        identity_to_records.setdefault(key, []).append(normalised)
+
+    # P-06：同 (api_key, base_url, model) 三元组的多条飞书记录全部拒绝回写，
+    # 避免覆盖前一条、漏掉其上的历史 Hermes 标记。
+    ambiguous = {
+        key: members
+        for key, members in identity_to_records.items()
+        if len(members) > 1
+    }
+    if ambiguous:
+        sample = next(iter(ambiguous))
+        members = ambiguous[sample]
+        raise RuntimeError(
+            f"cleanup_feishu_status: identity {sample!r} matched "
+            f"{len(members)} Feishu records; refusing to write status to "
+            "ambiguous duplicates (P-06)"
+        )
+
+    checked: dict[str, tuple[dict, tuple[bool, str, str | None, str], str, str, str | None]] = {}
+    for key, members in identity_to_records.items():
+        normalised = members[0]
         record_id = normalised["record_id"]
         fields = fields_by_id.get(record_id, {})
-        checked[key] = (
+        checked[record_id] = (
             normalised,
-            result,
+            health_results[key],
             value(fields, "状态"),
             value(fields, "备注"),
             normalised.get("provider_update"),
@@ -152,11 +174,15 @@ def cleanup_feishu_status():
         )
     }
 
-    for key, (normalised, result, current_status, current_note, provider_update) in checked.items():
+    for record_id, (normalised, result, current_status, current_note, provider_update) in checked.items():
         is_valid, probe_status, error, _used_url = result
         tier = normalised["priority"]
-        record_id = normalised["record_id"]
         fields = fields_by_id.get(record_id, {})
+        key = pool_identity(
+            normalised["api_key"],
+            normalised["base_url"],
+            normalised["model"],
+        )
         original_key = pool_identity(
             normalised["api_key"],
             normalise_base_url(value(fields, "Base URL")),

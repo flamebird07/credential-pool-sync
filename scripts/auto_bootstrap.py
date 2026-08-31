@@ -36,6 +36,7 @@ from sync_credential_pool import (
     group_by_priority,
     collect_active_tier,
     identity as pool_identity,
+    add_agent_marker_exclusive,
 )
 
 
@@ -256,39 +257,43 @@ def main():
             print(f"Switched to [{label}]; updated {path}")
             record_id = record.get("record_id")
             if record_id:
+                # P-03 fix：飞书状态回写必须持有主流程的 workflow 锁
+                # （credential-pool-sync.workflow.lock），不能继续使用 .rotation，
+                # 否则与 switch_next / runtime 路径交错、并发下出现多条使用中。
+                workflow_lock = Path(__file__).resolve().parent / "credential-pool-sync.workflow.lock"
                 try:
-                    token = gt()
-                    agent_name = get_agent_name()
-                    # 从 records 中找到旧凭证的 record_id
-                    old_record_id = None
-                    if old_identity:
-                        for candidate in records:
-                            candidate_identity = pool_identity(
-                                candidate.get("api_key", ""),
-                                candidate.get("base_url", ""),
-                                candidate.get("model", ""),
-                            )
-                            if candidate_identity == old_identity:
-                                old_record_id = candidate.get("record_id")
-                                break
+                    with locked_path(workflow_lock, timeout=120):
+                        token = gt()
+                        agent_name = get_agent_name()
+                        feishu_records = gr(token)
 
-                    feishu_records = gr(token)
-
-                    # 先清理旧凭证的 Agent 标记
-                    if old_record_id and old_record_id != record_id:
+                        # add_agent_marker_exclusive 全表排他：先把 agent_name
+                        # 从其它记录剥除，再给 record_id 添加——彻底杜绝
+                        # 并发场景下出现的"两条使用中"。旧的 old_record_id
+                        # 查找循环由 helper 替代。
+                        projected = []
                         for r in feishu_records:
-                            if r["record_id"] == old_record_id:
-                                old_status = r.get("fields", {}).get("状态", "")
-                                cleaned_status = status_remove(old_status, agent_name)
-                                us(token, old_record_id, cleaned_status)
-                                break
-
-                    # 再更新新凭证的 Agent 标记
-                    for r in feishu_records:
-                        if r["record_id"] == record_id:
-                            new_status = status_add(r.get("fields", {}).get("状态", ""), agent_name)
-                            us(token, record_id, new_status, note="验证通过")
-                            break
+                            rid = r.get("record_id", "")
+                            if not rid:
+                                continue
+                            projected.append({
+                                "record_id": rid,
+                                "status": str((r.get("fields") or {}).get("状态", "") or "").strip(),
+                            })
+                        new_target_status, stripped = add_agent_marker_exclusive(
+                            projected, record_id, agent_name
+                        )
+                        if new_target_status is None:
+                            raise RuntimeError(
+                                f"Target record {record_id} not present in current Feishu records; "
+                                "refusing to write agent marker"
+                            )
+                        us(token, record_id, new_target_status, note="验证通过")
+                        for stripped_record in projected:
+                            rid = stripped_record["record_id"]
+                            if rid == record_id:
+                                continue
+                            us(token, rid, stripped_record["status"])
                 except Exception as exc:
                     print(f"WARNING: failed to update Feishu credential statuses: {exc}", file=sys.stderr)
             return 0

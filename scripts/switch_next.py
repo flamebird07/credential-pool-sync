@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""切换到下一个可用凭证 v7.28.0。"""
+"""切换到下一个可用凭证 v7.29.0。"""
 import argparse, json, os, sys, urllib.request, urllib.error, time, subprocess, re, msvcrt, random
 import uuid
 
@@ -25,6 +25,7 @@ from sync_credential_pool import (
     collect_active_tier,
     load_bitable_ids,
     identity as pool_identity,
+    add_agent_marker_exclusive,
 )
 
 def get_hermes_home():
@@ -376,19 +377,42 @@ def main():
             feishu_records = gr(token)
             if not target.get("record_id"):
                 raise RuntimeError("Target credential has no Feishu record_id; refusing to switch")
-            new_r = next((r for r in feishu_records if r["record_id"] == target["record_id"]), None)
-            if not new_r:
-                raise RuntimeError(f"Target record {target['record_id']} no longer exists in Feishu; refusing to switch")
-            current_status = new_r.get("fields", {}).get("状态", "")
-            new_status = status_add(current_status, agent_name)
-            us(token, target["record_id"], new_status, note="验证通过")
             if not target.get("old_record_id"):
                 raise RuntimeError("Target has no old_record_id; refusing to switch")
+
+            # 把飞书原始记录投影成 helper 期望的最小 dict（含 record_id 与 status）。
+            # add_agent_marker_exclusive 全表排他处理：先把 agent_name 从所有
+            # 其他记录剥除，再给 target 记录添加——彻底杜绝并发场景下出现的
+            # "两条使用中"（P-01）。
+            projected = []
+            for r in feishu_records:
+                rid = r.get("record_id", "")
+                if not rid:
+                    continue
+                projected.append({
+                    "record_id": rid,
+                    "status": str((r.get("fields") or {}).get("状态", "") or "").strip(),
+                })
+            target_rid = target["record_id"]
+            new_target_status, stripped = add_agent_marker_exclusive(
+                projected, target_rid, agent_name
+            )
+            if new_target_status is None:
+                raise RuntimeError(
+                    f"Target record {target_rid} not present in current Feishu records; "
+                    "refusing to switch"
+                )
+
+            # 校验旧记录仍存在于飞书（不允许在写 config 前丢失旧记录）
             old_r = next((r for r in feishu_records if r["record_id"] == target["old_record_id"]), None)
             if not old_r:
-                raise RuntimeError(f"Old record {target['old_record_id']} no longer exists in Feishu; refusing to switch")
+                raise RuntimeError(
+                    f"Old record {target['old_record_id']} no longer exists in Feishu; "
+                    "refusing to switch"
+                )
+
+            # 构造旧记录的备注（沿用旧逻辑：优先沿用现有备注，否则按状态推断）
             old_fields = old_r.get("fields", {})
-            old_status = old_fields.get("状态", "")
             old_note = str(old_fields.get("备注", "") or "").strip()
             if not old_note:
                 old_status_val = target.get("old_status", "")
@@ -398,8 +422,19 @@ def main():
                     old_note = "Key 无效"
                 else:
                     old_note = "待命"
-            new_status = status_remove(old_status, agent_name)
-            us(token, target["old_record_id"], new_status, note=old_note)
+
+            # 回写飞书：target 标记 + 所有被排他剥除的旧记录
+            us(token, target_rid, new_target_status, note="验证通过")
+            old_rid = target["old_record_id"]
+            for stripped_record in projected:
+                rid = stripped_record["record_id"]
+                if rid == target_rid:
+                    continue
+                # old_record 备注必须保留（独立于 status 字段）
+                note = old_note if rid == old_rid else None
+                # status 已经被 helper 改写并通过 reference 反映到 projected 中
+                us(token, rid, stripped_record["status"], note=note)
+
             path = update_runtime_main_model(target)
     except Exception as exc:
         print(f"ERROR: 切换事务未完成，config.yaml 未变更: {exc}", file=sys.stderr)

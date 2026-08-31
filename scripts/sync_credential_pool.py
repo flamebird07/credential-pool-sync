@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""凭证池同步脚本 v7.28.0 — 含连通性验证、状态回写和安全配置加载。"""
+"""凭证池同步脚本 v7.29.0 — 含连通性验证、状态回写和安全配置加载。"""
 import argparse, json, os, sys, urllib.request, urllib.error, time, subprocess, re, msvcrt
 import random
 import uuid
@@ -204,19 +204,67 @@ def get_agent_name():
     return mapping.get(hostname, f"Hermes({hostname})")
 
 def agents(s):
-    """从状态字符串提取 agent 名单；兼容带健康后缀的 "🔄 AgentB使用中 ⛔ 限流"。"""
+    """从状态字符串提取 agent 名单；兼容带健康后缀的 "🔄 AgentB使用中 ⛔ 限流"。
+
+    解析后对每个名字 ``strip()``，消除 ``Hermes +Hermes `` 之类空白变体导致的
+    字符串精确比较失败（P-07）。
+    """
     match = re.search(r"^🔄 (.+?)使用中", s or "")
-    return match.group(1).split("+") if match else []
+    if not match:
+        return []
+    return [name.strip() for name in match.group(1).split("+")]
 
 def status_add(s, name):
-    """添加 agent 到状态。"""
-    names = "+".join(dict.fromkeys(agents(s) + [name]))
-    return f"🔄 {names}使用中"
+    """添加 agent 到状态；空 name 视为无操作，原样返回避免污染。"""
+    # 空白归一化；查重后再拼接，避免 "Hermes +Hermes" 这种重复条目（P-07）
+    name = str(name or "").strip()
+    if not name:
+        return s
+    existing = [n for n in agents(s) if n]
+    if name in existing:
+        merged = "+".join(existing)
+    else:
+        merged = "+".join(existing + [name]) if existing else name
+    return f"🔄 {merged}使用中"
 
 def status_remove(s, name):
-    """从状态移除 agent。"""
-    names = [agent for agent in agents(s) if agent != name]
-    return f"🔄 {'+'.join(names)}使用中" if names else S_A
+    """从状态移除 agent；不在则保留原状态含健康后缀。"""
+    current_agents = agents(s)
+    if name not in current_agents:
+        # 原状态不含该 agent：保持原状态不变，避免覆盖限流/不可用等健康信号
+        return s
+    names = [agent for agent in current_agents if agent != name]
+    if not names:
+        if s.startswith("🔄") and "使用中 " in s:
+            return s.split("使用中 ", 1)[1].lstrip()
+        return S_A
+    return f"🔄 {'+'.join(names)}使用中"
+
+def add_agent_marker_exclusive(records, target_rid, agent_name):
+    """Atomically strip ``agent_name`` from every record except ``target_rid``
+    and append it to ``target_rid``'s status.
+
+    必须由调用方持有 ``credential-pool-sync.workflow.lock``；本函数不做并发控制。
+    严格按 record_id 全表扫描后再写入，禁止逐记录读写交替——后者在并发场景下
+    会被另一进程抢锁形成"两条使用中"。
+    返回 ``(new_target_status, stripped_record_ids)`` 供调用方决定是否回写。
+    """
+    cleaned = []
+    new_target_status = None
+    for record in records:
+        rid = record.get("record_id", "")
+        if not rid:
+            continue
+        current = record.get("status", "") or ""
+        if rid == target_rid:
+            new_target_status = status_add(current, agent_name)
+            continue
+        if agent_name in agents(current):
+            stripped = status_remove(current, agent_name)
+            if stripped != current:
+                record["status"] = stripped
+                cleaned.append(rid)
+    return new_target_status, cleaned
 
 def health_status(is_valid, status, error=None):
     """Map a probe result to the health field; ownership never belongs here."""
@@ -1174,7 +1222,7 @@ def _read_existing_auth():
 
 
 def _sync_unlocked(skip_health_rotate=False):
-    print("="*50); print("凭证池同步 v7.28.0"); print("="*50)
+    print("="*50); print("凭证池同步 v7.29.0"); print("="*50)
     tok = gt()
     rs = gr(tok); print(f"\n📋 飞书: {len(rs)} 条")
     pending_updates = []
@@ -1405,56 +1453,23 @@ def mark_runtime_failure(failure_kind):
 
     Runtime identity is supplied by the gateway through environment variables
     so a fallback route is never confused with the globally configured primary
-    route.  Model + exact Base URL must identify exactly one record; otherwise
-    this function fails closed rather than writing a misleading status.
+    route.  Model + exact Base URL + API key (三元组) must identify exactly
+    one record; otherwise this function fails closed rather than writing a
+    misleading status.  P-05 fix.
     """
     model = str(os.environ.get("HERMES_FAILURE_MODEL", "") or "").strip().lower()
     base_url = normalise_base_url(os.environ.get("HERMES_FAILURE_BASE_URL", ""))
+    api_key = str(os.environ.get("HERMES_FAILURE_API_KEY", "") or "").strip()
     if not model or not base_url:
         config = yaml.safe_load(get_runtime_config_path().read_text(encoding="utf-8")) or {}
         current = config.get("model") or {}
         model = str(current.get("default", "") or "").strip().lower()
         base_url = normalise_base_url(current.get("base_url", ""))
+        if not api_key:
+            api_key = str(current.get("api_key", "") or "").strip()
     if not model or not base_url:
         raise ValueError("runtime failure identity is missing model or base_url")
 
-    token = gt()
-    matches = []
-    for raw in gr(token):
-        record = _normalise_record(raw)
-        if not record:
-            continue
-        if record["model"].strip().lower() == model and normalise_base_url(record["base_url"]) == base_url:
-            matches.append(record)
-    if not matches:
-        raise ValueError("runtime failure identity matched 0 Feishu records")
-
-    rate_limited = failure_kind in {"rate_limit", "billing", "upstream_rate_limit"}
-    status = S_R if rate_limited else S_U
-    note = f"Hermes runtime failure: {failure_kind}"
-    agent_name = get_agent_name()
-    for m in matches:
-        # 运行时失败必须经 reconcile_agent_status() 合成新状态：先读该记录当前
-        # 状态，保留同一凭证上其他 Agent 的使用中标记，同时让失败信号可见
-        # （如 "🔄 AgentB使用中 ⛔ 限流"）；禁止用裸健康状态直接覆盖。
-        new_status = reconcile_agent_status(
-            m["status"], agent_name, is_current=False, is_valid=False, probe_status=status
-        )
-        us(token, m["record_id"], new_status, note=note)
-        print(f"Marked runtime failure for {m['label'] or m['model']}: {failure_kind}")
-
-
-def mark_runtime_active():
-    """Show the exact credential currently used by Hermes in Feishu.
-
-    The API key is used only to disambiguate duplicate model/URL rows and is
-    never logged.  Ambiguous or missing identities fail closed.
-    """
-    model = str(os.environ.get("HERMES_RUNTIME_MODEL", "") or "").strip().lower()
-    base_url = normalise_base_url(os.environ.get("HERMES_RUNTIME_BASE_URL", ""))
-    api_key = str(os.environ.get("HERMES_RUNTIME_API_KEY", "") or "").strip()
-    if not model or not base_url or not api_key:
-        raise ValueError("runtime active identity is missing model, base_url, or api_key")
     token = gt()
     matches = []
     for raw in gr(token):
@@ -1467,16 +1482,99 @@ def mark_runtime_active():
             and record["api_key"] == api_key
         ):
             matches.append(record)
+    if not matches:
+        raise ValueError("runtime failure identity matched 0 Feishu records")
+    if len(matches) > 1:
+        # 多条命中：三元组未能唯一消歧，禁止批量写入错误的失败状态（P-05）
+        raise ValueError(
+            f"runtime failure identity matched {len(matches)} Feishu records; "
+            "refusing to write ambiguous failure"
+        )
+
+    rate_limited = failure_kind in {"rate_limit", "billing", "upstream_rate_limit"}
+    status = S_R if rate_limited else S_U
+    note = f"Hermes runtime failure: {failure_kind}"
+    agent_name = get_agent_name()
+    m = matches[0]
+    # 运行时失败必须经 reconcile_agent_status() 合成新状态：先读该记录当前
+    # 状态，保留同一凭证上其他 Agent 的使用中标记，同时让失败信号可见
+    # （如 "🔄 AgentB使用中 ⛔ 限流"）；禁止用裸健康状态直接覆盖。
+    new_status = reconcile_agent_status(
+        m["status"], agent_name, is_current=False, is_valid=False, probe_status=status
+    )
+    us(token, m["record_id"], new_status, note=note)
+    print(f"Marked runtime failure for {m['label'] or m['model']}: {failure_kind}")
+
+
+def mark_runtime_active():
+    """Show the exact credential currently used by Hermes in Feishu.
+
+    The API key is used only to disambiguate duplicate model/URL rows and is
+    never logged.  Ambiguous or missing identities fail closed.
+
+    P-02 fix: 必须持有 ``credential-pool-sync.workflow.lock``，并先从全表剥除
+    同 agent 标记，避免并发场景下出现"两条使用中"。
+    """
+    model = str(os.environ.get("HERMES_RUNTIME_MODEL", "") or "").strip().lower()
+    base_url = normalise_base_url(os.environ.get("HERMES_RUNTIME_BASE_URL", ""))
+    api_key = str(os.environ.get("HERMES_RUNTIME_API_KEY", "") or "").strip()
+    if not model or not base_url or not api_key:
+        raise ValueError("runtime active identity is missing model, base_url, or api_key")
+    token = gt()
+    raw_records = gr(token)
+    matches = []
+    for raw in raw_records:
+        record = _normalise_record(raw)
+        if not record:
+            continue
+        if (
+            record["model"].strip().lower() == model
+            and normalise_base_url(record["base_url"]) == base_url
+            and record["api_key"] == api_key
+        ):
+            matches.append(record)
     if len(matches) != 1:
         raise ValueError(f"runtime active identity matched {len(matches)} Feishu records")
-    record = matches[0]
-    current_status = ""
-    for raw in gr(token):
-        if raw.get("record_id") == record["record_id"]:
-            current_status = str((raw.get("fields") or {}).get("状态", "") or "")
-            break
-    us(token, record["record_id"], status_add(current_status, get_agent_name()), note="Hermes runtime active")
-    print(f"Marked runtime active for {record['label'] or record['model']}")
+    target = matches[0]
+    target_rid = target["record_id"]
+
+    # 必须持 workflow 锁，否则并发运行的 mark_runtime_active 会形成
+    # "两条使用中"（P-02）。
+    workflow_lock = Path(__file__).resolve().parent / "credential-pool-sync.workflow.lock"
+    with locked_path(workflow_lock, timeout=120):
+        agent_name = get_agent_name()
+        # 在锁内重读飞书，保证看到的 status 是最新值
+        token = gt()
+        latest_records = gr(token)
+        projected = []
+        latest_by_rid = {}
+        for r in latest_records:
+            rid = r.get("record_id", "")
+            if not rid:
+                continue
+            latest_by_rid[rid] = r
+            projected.append({
+                "record_id": rid,
+                "status": str((r.get("fields") or {}).get("状态", "") or "").strip(),
+            })
+        if target_rid not in latest_by_rid:
+            raise ValueError(
+                f"runtime active target record {target_rid} disappeared after lock; refusing to write"
+            )
+        new_target_status, stripped = add_agent_marker_exclusive(
+            projected, target_rid, agent_name
+        )
+        if new_target_status is None:
+            raise ValueError(
+                f"add_agent_marker_exclusive returned no status for {target_rid}; refusing to write"
+            )
+        us(token, target_rid, new_target_status, note="Hermes runtime active")
+        for stripped_record in projected:
+            rid = stripped_record["record_id"]
+            if rid == target_rid:
+                continue
+            us(token, rid, stripped_record["status"])
+    print(f"Marked runtime active for {target['label'] or target['model']}")
 
 
 def main():
