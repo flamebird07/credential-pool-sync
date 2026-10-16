@@ -233,12 +233,14 @@ def status_remove(s, name):
     if name not in current_agents:
         # 原状态不含该 agent：保持原状态不变，避免覆盖限流/不可用等健康信号
         return s
+    # 保留"使用中 "之后的健康后缀（如 "⛔ 限流"）；剥除 agent 不等于抹掉健康信号
+    suffix = ""
+    if s.startswith("🔄") and "使用中 " in s:
+        suffix = " " + s.split("使用中 ", 1)[1].lstrip()
     names = [agent for agent in current_agents if agent != name]
     if not names:
-        if s.startswith("🔄") and "使用中 " in s:
-            return s.split("使用中 ", 1)[1].lstrip()
-        return S_A
-    return f"🔄 {'+'.join(names)}使用中"
+        return suffix.lstrip() or S_A
+    return f"🔄 {'+'.join(names)}使用中{suffix}"
 
 def add_agent_marker_exclusive(records, target_rid, agent_name):
     """Atomically strip ``agent_name`` from every record except ``target_rid``
@@ -284,14 +286,24 @@ def reconcile_agent_status(current_status, agent_name, is_current, is_valid, pro
 
     - Valid + this Agent is on the active credential → add the Agent marker.
     - Valid + this Agent is not on the active credential → strip the Agent marker.
-    - Invalid → strip the Agent marker; other Agents' markers (if any) are kept
-      with the fresh health status appended (e.g. "🔄 AgentB使用中 ⛔ 限流"),
-      so the health signal stays visible instead of being masked; if no Agent
-      remains, fall back to the bare health status.
+    - Invalid + this Agent is still on the active credential → keep the Agent
+      marker with the health status appended (e.g. "🔄 Hermes使用中 ⛔ 限流").
+      Hermes keeps using a rate-limited credential until a rotation succeeds;
+      stripping the marker there hides the in-use state in Feishu even though
+      config.yaml still routes through this credential.
+    - Invalid + not on the active credential → strip the Agent marker; other
+      Agents' markers (if any) are kept with the fresh health status appended
+      (e.g. "🔄 AgentB使用中 ⛔ 限流"), so the health signal stays visible
+      instead of being masked; if no Agent remains, fall back to the bare
+      health status.
     """
     base_status = health_status(is_valid, probe_status, error)
     if is_valid and is_current:
         merged = status_add(current_status, agent_name)
+    elif not is_valid and is_current:
+        merged = status_add(current_status, agent_name)
+        if base_status != S_A:
+            merged = f"{merged} {base_status}"
     else:
         remaining = [agent for agent in agents(current_status) if agent != agent_name]
         if not remaining:
@@ -1430,6 +1442,25 @@ def _sync_unlocked(skip_health_rotate=False):
                             existing_note = new_r.get("fields", {}).get("备注") or ""
                             note = None if existing_note.strip() else "验证通过"
                             us(token, target["record_id"], new_status, note=note)
+                        # reconcile_agent_status 对"限流但仍在使用"的旧主模型保留
+                        # 使用中标记；切换成功后必须剥除，否则留下两条使用中。
+                        old_r = next(
+                            (
+                                r for r in records_list
+                                if r.get("record_id") != target.get("record_id")
+                                and current_identity == identity(
+                                    str((r.get("fields") or {}).get("API Key", "") or ""),
+                                    (r.get("fields") or {}).get("Base URL", ""),
+                                    str((r.get("fields") or {}).get("模型", "") or ""),
+                                )
+                            ),
+                            None,
+                        )
+                        if old_r:
+                            old_status = str((old_r.get("fields") or {}).get("状态", "") or "")
+                            stripped = status_remove(old_status, agent_name)
+                            if stripped != old_status:
+                                us(token, old_r["record_id"], stripped)
                     except Exception as exc:
                         print(f"WARNING: 回写飞书状态失败: {exc}", file=sys.stderr)
         else:
@@ -1456,6 +1487,13 @@ def mark_runtime_failure(failure_kind):
     route.  Model + exact Base URL + API key (三元组) must identify exactly
     one record; otherwise this function fails closed rather than writing a
     misleading status.  P-05 fix.
+
+    S2 并发补修：整个判定+写入必须在 ``credential-pool-sync.workflow.lock``
+    内完成——迟到的主模型失败请求在切换发生后到达时，锁内重读 config 判定
+    is_current 已为 False，只剥除旧路由记录上的本 agent 标记，绝不触碰
+    （更不得重加标记到）新路由记录；若仍为当前主模型，则复用
+    add_agent_marker_exclusive 全表排他：清其它记录的本 agent 标记、给目标
+    加标记并叠加健康后缀（保留其他 Agent 的标记与健康信号）。
     """
     model = str(os.environ.get("HERMES_FAILURE_MODEL", "") or "").strip().lower()
     base_url = normalise_base_url(os.environ.get("HERMES_FAILURE_BASE_URL", ""))
@@ -1469,41 +1507,79 @@ def mark_runtime_failure(failure_kind):
             api_key = str(current.get("api_key", "") or "").strip()
     if not model or not base_url:
         raise ValueError("runtime failure identity is missing model or base_url")
-
-    token = gt()
-    matches = []
-    for raw in gr(token):
-        record = _normalise_record(raw)
-        if not record:
-            continue
-        if (
-            record["model"].strip().lower() == model
-            and normalise_base_url(record["base_url"]) == base_url
-            and record["api_key"] == api_key
-        ):
-            matches.append(record)
-    if not matches:
-        raise ValueError("runtime failure identity matched 0 Feishu records")
-    if len(matches) > 1:
-        # 多条命中：三元组未能唯一消歧，禁止批量写入错误的失败状态（P-05）
-        raise ValueError(
-            f"runtime failure identity matched {len(matches)} Feishu records; "
-            "refusing to write ambiguous failure"
-        )
+    failing_identity = identity(api_key, base_url, model)
 
     rate_limited = failure_kind in {"rate_limit", "billing", "upstream_rate_limit"}
-    status = S_R if rate_limited else S_U
+    health_status_value = S_R if rate_limited else S_U
     note = f"Hermes runtime failure: {failure_kind}"
     agent_name = get_agent_name()
-    m = matches[0]
-    # 运行时失败必须经 reconcile_agent_status() 合成新状态：先读该记录当前
-    # 状态，保留同一凭证上其他 Agent 的使用中标记，同时让失败信号可见
-    # （如 "🔄 AgentB使用中 ⛔ 限流"）；禁止用裸健康状态直接覆盖。
-    new_status = reconcile_agent_status(
-        m["status"], agent_name, is_current=False, is_valid=False, probe_status=status
-    )
-    us(token, m["record_id"], new_status, note=note)
-    print(f"Marked runtime failure for {m['label'] or m['model']}: {failure_kind}")
+
+    workflow_lock = Path(__file__).resolve().parent / "credential-pool-sync.workflow.lock"
+    with locked_path(workflow_lock, timeout=120):
+        # 锁内重读当前配置：切换是否已发生以锁内快照为准。
+        current_config = yaml.safe_load(get_runtime_config_path().read_text(encoding="utf-8")) or {}
+        current_model_cfg = current_config.get("model") or {}
+        current_identity = identity(
+            current_model_cfg.get("api_key", ""),
+            current_model_cfg.get("base_url", ""),
+            current_model_cfg.get("default", ""),
+        )
+        is_current = failing_identity == current_identity
+
+        # 锁内重读全表，三元组精确定位；0 条或多条命中均 fail closed。
+        token = gt()
+        raw_records = gr(token)
+        projected = []
+        matches = []
+        for raw in raw_records:
+            rid = raw.get("record_id", "")
+            if not rid:
+                continue
+            fields = raw.get("fields") or {}
+            status = str(fields.get("状态", "") or "").strip()
+            projected.append({"record_id": rid, "status": status})
+            if (
+                str(fields.get("模型", "") or "").strip().lower() == model
+                and normalise_base_url(fields.get("Base URL", "")) == base_url
+                and str(fields.get("API Key", "") or "").strip() == api_key
+            ):
+                matches.append(rid)
+        if len(matches) != 1:
+            raise ValueError(
+                f"runtime failure identity matched {len(matches)} Feishu records; "
+                "refusing to write ambiguous failure"
+            )
+        target_rid = matches[0]
+        target_status = next(p["status"] for p in projected if p["record_id"] == target_rid)
+
+        if is_current:
+            # 全表排他：剥其它记录的本 agent 标记（status_remove 保留各记录
+            # 健康后缀与其他 agent），目标记录加标记并叠加本次健康后缀。
+            # 只回写 helper 实际剥除的记录（stripped），完全未变的记录零写入。
+            new_target_status, stripped_rids = add_agent_marker_exclusive(
+                projected, target_rid, agent_name
+            )
+            if new_target_status is None:
+                raise ValueError(
+                    f"runtime failure target record {target_rid} disappeared in lock; refusing to write"
+                )
+            if health_status_value != S_A:
+                new_target_status = f"{new_target_status} {health_status_value}"
+            status_by_rid = {p["record_id"]: p["status"] for p in projected}
+            # 先清旧标记再写新目标：即使中途局部失败，也只会短暂少标记而不会
+            # 出现"两条使用中"的双标记窗口。
+            for rid in stripped_rids:
+                us(token, rid, status_by_rid[rid])
+            us(token, target_rid, new_target_status, note=note)
+        else:
+            # 旧路由迟到失败：只剥该记录上的本 agent 标记并保留健康信号与其他
+            # agent；新路由（当前主模型）记录的标记不在本函数触碰范围内。
+            new_status = reconcile_agent_status(
+                target_status, agent_name, is_current=False, is_valid=False,
+                probe_status=health_status_value,
+            )
+            us(token, target_rid, new_status, note=note)
+    print(f"Marked runtime failure for record {target_rid}: {failure_kind} (is_current={is_current})")
 
 
 def mark_runtime_active():
