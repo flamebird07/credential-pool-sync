@@ -82,4 +82,27 @@ python scripts/setup.py --bitable-app-token app_xxx
 
 若该多维表格没有名为 `凭证池` 的数据表，技能会新建该表并补齐标准字段。它会在飞书中提示用户填写 API Key、Base URL 和模型；只有至少一条凭证通过健康检查后，才会启用定时同步和 Gateway 启动钩子。权限、表格或有效凭证不满足时，部署以未激活状态退出，不会让 Hermes 因空凭证池进入自动运转。
 
-当前版本：v7.27.0。
+当前版本：v7.30.0。
+
+<a id="gateway-upgrade"></a>
+## 升级已有的 Windows 网关
+
+7.30.0 将定时同步和运行时切换统一到已安装技能。飞书文档和表格标识必须来自同一组配置。完整的环境变量对优先，其次读取配置文件中的完整配对。健康检查要求返回对应协议的消息结构。遇到账户额度或认证错误时，网关在本轮排除失败凭证，按优先级查找可用模型。
+
+随附的增量补丁适用于已集成凭证池的 Hermes 0.19.0 Windows 网关。它依赖已有的 `_refresh_credential_pool_before_failover` 等函数。请先备份网关的两个 Python 文件和旧定时入口。在已安装的技能根目录执行以下命令。若检查失败，请核对版本和本地修改后再合并。
+
+```powershell
+$patch = (Resolve-Path patches/hermes-0.19.0-gateway.patch).Path
+$site = Join-Path $env:APPDATA 'uv/tools/hermes-agent/Lib/site-packages'
+$cron = Join-Path $env:LOCALAPPDATA 'hermes/scripts/credential_pool_sync.py'
+git -C $site -c core.autocrlf=false apply --reverse --check $patch 2>$null
+if ($LASTEXITCODE -ne 0) {
+    git -C $site -c core.autocrlf=false apply --check $patch
+    if ($LASTEXITCODE -ne 0) { throw '网关版本或修改不匹配' }
+    git -C $site -c core.autocrlf=false apply $patch
+    if ($LASTEXITCODE -ne 0) { throw '应用网关补丁失败' }
+}
+Copy-Item -LiteralPath scripts/cron_entry.py -Destination $cron
+```
+
+在网关空闲时重启。核对飞书连接、主模型、备用列表和使用中标记。Hermes 升级可能替换网关文件，升级后请重新检查补丁兼容性。新安装时 `setup.py` 会部署定时入口，网关补丁仍需单独检查。运行 `python -m pytest tests -q` 可离线验证技能。

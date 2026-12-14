@@ -26,7 +26,7 @@ class OpenCodeAndSiliconFlowTests(unittest.TestCase):
 
         captured = []
         original_request = sync._health_request
-        sync._health_request = lambda request, timeout: (captured.append(request) or (200, b'{"id":"ok"}'))
+        sync._health_request = lambda request, timeout: (captured.append(request) or (200, b'{"choices":[{"message":{"role":"assistant","content":"ok"}}]}'))
         try:
             self.assertEqual(sync.tk("open code", "key", base_url, "ox-alpha-free")[0], True)
         finally:
@@ -40,7 +40,7 @@ class OpenCodeAndSiliconFlowTests(unittest.TestCase):
 
         captured = []
         original_request = sync._health_request
-        sync._health_request = lambda request, timeout: (captured.append(request) or (200, b'{}'))
+        sync._health_request = lambda request, timeout: (captured.append(request) or (200, b'{"type":"message","content":[]}'))
         try:
             self.assertEqual(sync.tk("siliconflow", "key", base_url, "zai-org/GLM-4.5V")[0], True)
         finally:

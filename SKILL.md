@@ -2,7 +2,7 @@
 ---
 name: credential-pool-sync
 description: "Synchronize, health-check, rotate, and reconcile credentials stored in Feishu Bitable for Hermes and Claude Code. Use when enabling the Claude Code credential pool, switching exhausted credentials, or managing Feishu credential-pool health."
-version: 7.27.0
+version: 7.30.0
 author: Hermes Agent
 platforms: [windows]
 metadata:
@@ -11,7 +11,9 @@ metadata:
     related_skills: [feishu-bitable, hermes-agent]
 ---
 
-# Credential Pool Sync v7.27.0
+# Credential Pool Sync v7.30.0
+
+For existing installations, follow the [gateway and cron upgrade instructions](README.md#gateway-upgrade). Use the paired Bitable identifiers from a single source. Gateway failover checks tiers in order and excludes failed routes for the turn. Scheduled full sync checks all tiers.
 
 This skill synchronizes API credentials from Feishu into Hermes `auth.json`, rotates the active model in `config.yaml`, and reconciles Feishu health/in-use status. The installed skill directory is canonical at:
 

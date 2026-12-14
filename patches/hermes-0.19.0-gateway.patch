@@ -1,0 +1,123 @@
+--- a/agent/chat_completion_helpers.py
++++ b/agent/chat_completion_helpers.py
+@@ -1555,6 +1555,7 @@
+     else:
+         failure_kind = "runtime_error"
+     child_env = os.environ.copy()
++    child_env["HERMES_FAILURE_API_KEY"] = str(getattr(agent, "api_key", "") or "")
+     child_env["HERMES_FAILURE_MODEL"] = str(getattr(agent, "model", "") or "")
+     child_env["HERMES_FAILURE_BASE_URL"] = str(getattr(agent, "base_url", "") or "")
+     try:
+@@ -1701,9 +1702,18 @@
+         logger.warning("Credential-pool refresh skipped: sync script is unavailable")
+         return
+
++    failed = getattr(agent, "_pool_failed_routes", {})
++    agent._pool_failed_routes = failed
++    route = tuple(str(getattr(agent, attr, "") or "").strip() for attr in ("api_key", "base_url", "model"))
++    if all(route) and reason in {FailoverReason.rate_limit, FailoverReason.billing,
++                                 FailoverReason.upstream_rate_limit, FailoverReason.auth}:
++        failed[route] = "auth" if reason == FailoverReason.auth else "rate_limit"
++    child_env = os.environ.copy()
++    child_env["HERMES_POOL_FAILED_ROUTES"] = json.dumps([list(k) + [v] for k, v in failed.items()])
+     try:
+         result = subprocess.run(
+             [sys.executable, script],
++            env=child_env,
+             capture_output=True,
+             text=True,
+             encoding="utf-8",
+@@ -1714,7 +1724,7 @@
+         logger.warning("Credential-pool refresh failed before fallback: %s", exc)
+         return
+     if result.returncode != 0:
+-        detail = (result.stderr or result.stdout).strip().replace("\n", " ")[:500]
++        detail = result.stderr.strip().replace("\n", " ")[:500]
+         logger.warning(
+             "Credential-pool refresh failed before fallback (exit %s): %s",
+             result.returncode,
+@@ -1727,7 +1737,30 @@
+         from hermes_cli.config import load_config
+         from hermes_cli.fallback_config import get_fallback_chain
+
+-        refreshed_chain = get_fallback_chain(load_config())
++        config = load_config()
++        refreshed_chain = get_fallback_chain(config)
++        # Accept only routes that actually passed this refresh. An empty
++        # pool intentionally leaves the old primary on disk for later sync.
++        records = next((json.loads(line[len("__RECORDS__"):]) for line in
++                        reversed(result.stdout.splitlines()) if line.startswith("__RECORDS__")), [])
++        def route_id(entry):
++            return (str(entry.get("api_key") or "").strip(),
++                    str(entry.get("base_url") or "").strip().rstrip("/").lower(),
++                    str(entry.get("model") or "").strip().lower())
++        verified = {route_id(record) for record in records}
++        tried = getattr(agent, "_pool_tried_routes", set())
++        agent._pool_tried_routes = tried
++        tried.add(route_id(dict(zip(("api_key", "base_url", "model"), route))))
++        refreshed_chain = [entry for entry in refreshed_chain if route_id(entry) in verified - tried]
++        # Sync may have promoted the only usable route. It is deliberately
++        # absent from fallback_providers but this agent still uses the old one.
++        primary = config.get("model") or {}
++        if isinstance(primary, dict) and primary.get("provider") == "custom":
++            new_route = {k: primary.get(k) for k in ("provider", "base_url", "api_key")}
++            new_route["model"] = primary.get("default")
++            if (all(new_route.values()) and route_id(new_route) in verified - tried
++                    and not any(route_id(r) == route_id(new_route) for r in refreshed_chain)):
++                refreshed_chain.insert(0, new_route)
+         agent._fallback_chain = refreshed_chain
+         agent._fallback_index = 0
+         unavailable = getattr(agent, "_unavailable_fallback_keys", None)
+@@ -1821,8 +1854,12 @@
+     current_model = (getattr(agent, "model", "") or "").strip()
+     current_base_url = str(getattr(agent, "base_url", "") or "").rstrip("/").lower()
+     fb_base_url_for_dedup = (fb.get("base_url") or "").strip().rstrip("/").lower()
++    # Same endpoint and model may have multiple independent credentials.
++    different_key = bool(fb.get("api_key") and getattr(agent, "api_key", None)
++                         and fb["api_key"] != agent.api_key)
+     if (
+-        fb_provider == current_provider
++        not different_key
++        and fb_provider == current_provider
+         and fb_model == current_model
+         and fb_base_url_for_dedup == current_base_url
+     ):
+@@ -1832,7 +1869,8 @@
+         )
+         return agent._try_activate_fallback(reason)
+     if (
+-        fb_base_url_for_dedup
++        not different_key
++        and fb_base_url_for_dedup
+         and current_base_url
+         and fb_base_url_for_dedup == current_base_url
+         and fb_model == current_model
+--- a/agent/conversation_loop.py
++++ b/agent/conversation_loop.py
+@@ -734,6 +734,8 @@
+     # so this tally caps same-entry refreshes and lets the fallback chain take
+     # over instead of spinning. Reset here so each turn starts fresh. See #26080.
+     agent._auth_pool_refresh_counts = {}
++    agent._pool_failed_routes = {}
++    agent._pool_tried_routes = set()
+
+     # Optional opt-in runtime: if api_mode == codex_app_server, hand the
+     # turn to the codex app-server subprocess (terminal/file ops/patching
+@@ -3958,7 +3960,7 @@
+                             agent._buffer_status("⚠️ TLS certificate verification failed — trying fallback...")
+                         else:
+                             agent._buffer_status(f"⚠️ Non-retryable error (HTTP {status_code}) — trying fallback...")
+-                    if agent._try_activate_fallback():
++                    if agent._try_activate_fallback(reason=classified.reason):
+                         active_system_prompt = _sync_failover_system_message(
+                             agent, api_messages, active_system_prompt)
+                         retry_count = 0
+@@ -4156,7 +4158,7 @@
+                     # Try fallback before giving up entirely
+                     if agent._has_pending_fallback():
+                         agent._buffer_status(f"⚠️ Max retries ({max_retries}) exhausted — trying fallback...")
+-                    if agent._try_activate_fallback():
++                    if agent._try_activate_fallback(reason=classified.reason):
+                         active_system_prompt = _sync_failover_system_message(
+                             agent, api_messages, active_system_prompt)
+                         retry_count = 0

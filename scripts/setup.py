@@ -264,7 +264,7 @@ def register_cron_job():
     """
     注册定时同步 cron job。幂等：已存在同名则更新其 script/workdir 路径后写入。
 
-    脚本会先复制到 hermes/scripts/credential_pool_sync.py（稳定位置，不随技能目录移动），
+    仅将入口脚本复制到 hermes/scripts/credential_pool_sync.py（稳定位置，不随技能目录移动），
     cron job 的 script 字段用相对文件名，避免旧版绝对路径指向已迁移的技能目录导致失效。
     返回 (done, message)。
     """
@@ -281,8 +281,8 @@ def register_cron_job():
     else:
         data = {"jobs": []}
 
-    # 1. 把同步脚本复制到稳定位置
-    sync_src = SCRIPT_DIR / "sync_credential_pool.py"
+    # 1. 把入口脚本复制到稳定位置
+    sync_src = SCRIPT_DIR / "cron_entry.py"
     cron_scripts_dir = get_cron_scripts_dir()
     cron_scripts_dir.mkdir(parents=True, exist_ok=True)
     sync_dst = cron_scripts_dir / "credential_pool_sync.py"

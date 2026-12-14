@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""凭证池同步脚本 v7.29.0 — 含连通性验证、状态回写和安全配置加载。"""
+"""凭证池同步脚本 v7.30.0 — 含连通性验证、状态回写和安全配置加载。"""
 import argparse, json, os, sys, urllib.request, urllib.error, time, subprocess, re, msvcrt
 import random
 import uuid
@@ -129,6 +129,10 @@ def load_bitable_ids():
     """
     app_token = os.environ.get("FEISHU_BITABLE_APP_TOKEN", "").strip()
     table_id = os.environ.get("FEISHU_BITABLE_TABLE_ID", "").strip()
+    # A document and its table must originate from one complete source.
+    if app_token and table_id:
+        return app_token, table_id
+    app_token = table_id = ""
     try:
         config = yaml.safe_load(get_runtime_config_path().read_text(encoding="utf-8")) or {}
         feishu_mappings = [
@@ -141,12 +145,14 @@ def load_bitable_ids():
         for mapping in feishu_mappings:
             if not isinstance(mapping, dict):
                 continue
-            app_token = app_token or str(
+            app_token = str(
                 mapping.get("bitable_app_token") or mapping.get("app_token") or mapping.get("base_token") or ""
             ).strip()
-            table_id = table_id or str(
+            table_id = str(
                 mapping.get("bitable_table_id") or mapping.get("table_id") or ""
             ).strip()
+            if app_token and table_id:
+                return app_token, table_id
     except (OSError, UnicodeError, yaml.YAMLError):
         pass
     if not app_token or not table_id:
@@ -329,6 +335,8 @@ def gr(t):
     while True:
         u = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{base_token}/tables/{table_id}/records?page_size=100" + (f"&page_token={pt}" if pt else "")
         r = request_with_retry(urllib.request.Request(u, headers=h), timeout=15)
+        if r.get("code") not in (0, None) or not isinstance((r.get("data") or {}).get("items"), list):
+            raise RuntimeError(f"Feishu credential table read failed (code={r.get('code')})")
         a.extend(r["data"]["items"]); pt = r["data"].get("page_token", "")
         if not r["data"].get("has_more"): break
     return a
@@ -567,11 +575,23 @@ def tk(p, ak, bu, m):
                             err_msg = err.get("message", "")
                         err_code = err_code or data.get("code")
                         err_msg = err_msg or data.get("message", "")
-                    if err_code in ("SetLimitExceeded", "RateLimitExceeded", "LimitExceeded", "RateLimit"):
+                    if err_code in ("insufficient_quota", "SetLimitExceeded", "RateLimitExceeded", "LimitExceeded", "RateLimit"):
                         return False, S_R, f"HTTP {code}: 账号级 {err_code}", endpoint.rstrip("/")
-                except Exception:
-                    pass
-                return True, S_A, None, endpoint.rstrip("/")
+                except (ValueError, TypeError):
+                    data = None
+                # HTTP success alone includes HTML, status-only realtime
+                # acknowledgements and error envelopes. A one-token probe
+                # can truncate content but must still produce a message.
+                if isinstance(data, dict) and not data.get("error"):
+                    if anthropic:
+                        if data.get("type") == "message" and isinstance(data.get("content"), list):
+                            return True, S_A, None, endpoint.rstrip("/")
+                    elif isinstance(data.get("choices"), list) and any(
+                        isinstance(item, dict) and isinstance(item.get("message"), dict)
+                        and item["message"].get("role") == "assistant" for item in data["choices"]
+                    ):
+                        return True, S_A, None, endpoint.rstrip("/")
+                return False, S_U, "HTTP 200: missing chat message", endpoint.rstrip("/")
             # _health_request 仅在 2xx 时返回 (code, body)；429/401/403 由
             # 下方 except urllib.error.HTTPError 分支统一处理，此处无死分支。
             # 非 2xx 但未抛 HTTPError 的罕见情况，按服务暂不可用处理。
@@ -591,13 +611,17 @@ def tk(p, ak, bu, m):
                     body_l = (exc.read() or b"").lower()
                 except Exception:
                     body_l = b""
+                if exc.code == 403 and any(msg in body_l for msg in (
+                    b"insufficient_quota", b"free quota exhausted", b"setlimitexceeded",
+                )):
+                    return False, S_R, "HTTP 403: quota exhausted", endpoint.rstrip("/")
                 if exc.code == 403 and (
                     b"error code: 1010" in body_l
                     or b"cloudflare" in body_l
                     or b"attention required" in body_l
                     or b"ray id" in body_l
                 ):
-                    return True, S_A, "HTTP 403: Cloudflare/WAF probe blocked", endpoint.rstrip("/")
+                    return False, S_U, "HTTP 403: Cloudflare/WAF probe blocked", endpoint.rstrip("/")
                 # 非 Anthropic/longcat 的 /messages 端点返回 401/403 属于端点不匹配，
                 # 直接跳过并保留更早的错误信息（如 404 模型不存在）
                 if endpoint.endswith("/messages") and "anthropic" not in endpoint.lower() and "longcat" not in endpoint.lower():
@@ -632,7 +656,7 @@ def tk(p, ak, bu, m):
             except Exception:
                 _body_l = b""
             if b"cloudflare" in _body_l or b"attention required" in _body_l or b"ray id" in _body_l:
-                return True, S_A, f"HTTP {exc.code}: Cloudflare/WAF probe blocked", endpoint.rstrip("/")
+                return False, S_U, f"HTTP {exc.code}: Cloudflare/WAF probe blocked", endpoint.rstrip("/")
             root_cause = root_cause or f"HTTP {exc.code}: 服务暂不可用"
             last_endpoint = endpoint.rstrip("/")
             last_error = f"HTTP {exc.code}: 服务暂不可用"
@@ -843,14 +867,9 @@ def sync_fallback_providers(raw_records, health_results=None, healed_urls=None):
         identity_key = identity(api_key, base_url, model)
         if health_results is not None:
             result = health_results.get(identity_key)
-            if result and not result[0]:
-                status = result[1]
-                # Do not put a route with a confirmed model/access 404 into
-                # fallback.  It cannot recover through a retry and must not
-                # be mislabeled as an invalid key.
-                if status == S_I or status == S_R or "HTTP 404" in str(result[2] or ""):
-                    continue
-            
+            if not result or not result[0]:
+                continue
+
         # 跳过当前主模型（避免重复）
         if current_main_model and identity_key == current_main_model:
             continue
@@ -1119,7 +1138,7 @@ def group_by_priority(records):
     return groups
 
 
-def collect_active_tier(records_by_tier, skip_health_rotate=False, *, current_identity, agent_name):
+def collect_active_tier(records_by_tier, skip_health_rotate=False, *, current_identity, agent_name, check_all=False):
     """从档 0 起逐档健康检查，返回第一个含 ≥1 有效凭证的档。
 
     - 只健康检查 0..active 档；active 之上的档完全不检查、不读取。
@@ -1136,6 +1155,12 @@ def collect_active_tier(records_by_tier, skip_health_rotate=False, *, current_id
     active_tier = None
     active_valid_records = []
 
+    # Supplied only by the gateway for this turn. A tiny health probe can
+    # succeed even when the real request just hit a quota or access limit.
+    failed = {
+        identity(key, url, model): kind
+        for key, url, model, kind in json.loads(os.environ.get("HERMES_POOL_FAILED_ROUTES", "[]"))
+    }
     for tier in range(10):
         tier_records = records_by_tier.get(tier, [])
         if not tier_records:
@@ -1156,7 +1181,11 @@ def collect_active_tier(records_by_tier, skip_health_rotate=False, *, current_id
                 iv, s, e, _used_url = True, S_A, None, ""
             else:
                 print(f"\n  🔍 [{l or p}] ...", end=" ")
-                iv, s, e, _used_url = tk(p, ak, bu, m)
+                if original_identity in failed:
+                    kind = failed[original_identity]
+                    iv, s, e, _used_url = False, (S_R if kind == "rate_limit" else S_U), "Hermes runtime: " + kind, ""
+                else:
+                    iv, s, e, _used_url = tk(p, ak, bu, m)
                 if iv:
                     healed_url = endpoint_base_url(_used_url)
                     if healed_url and healed_url != bu:
@@ -1213,6 +1242,8 @@ def collect_active_tier(records_by_tier, skip_health_rotate=False, *, current_id
             # 与 SKILL 中"完整同步检查全部凭证并回写"的描述一致。
             active_tier = tier
             active_valid_records = valid_in_tier
+            if not check_all:
+                break
 
     return (active_tier, active_valid_records, health_results, pending_updates, healed_urls, url_updates)
 
@@ -1234,7 +1265,7 @@ def _read_existing_auth():
 
 
 def _sync_unlocked(skip_health_rotate=False):
-    print("="*50); print("凭证池同步 v7.29.0"); print("="*50)
+    print("="*50); print("凭证池同步 v7.30.0"); print("="*50)
     tok = gt()
     rs = gr(tok); print(f"\n📋 飞书: {len(rs)} 条")
     pending_updates = []
@@ -1282,6 +1313,7 @@ def _sync_unlocked(skip_health_rotate=False):
         skip_health_rotate=skip_health_rotate,
         current_identity=current_identity,
         agent_name=agent_name,
+        check_all=not skip_health_rotate and "HERMES_POOL_FAILED_ROUTES" not in os.environ,
     )
     pending_updates.extend(tier_pending)
 
@@ -1370,7 +1402,8 @@ def _sync_unlocked(skip_health_rotate=False):
             fields = r.get("fields") or {}
             if priority(fields.get("优先级", "")) == active_tier:
                 active_raw_records.append(r)
-    sync_fallback_providers(active_raw_records, health_results, healed_urls)
+    # Build the fallback list only after the primary selection is final.
+    # Otherwise the single newly selected route becomes its own fallback.
     # 清理 custom_providers 中的过期端点（fallback 已收敛到 active 档，不会误删高档 provider）
     if not skip_health_rotate:
         cleanup_custom_providers()
@@ -1389,8 +1422,6 @@ def _sync_unlocked(skip_health_rotate=False):
         print(f"\n\n⚠️ 无有效凭证，保留现有 credential_pool（{old_pool_count} 个）")
     else:
         print("\n\n⚠️ 无有效凭证，已清空 credential_pool")
-    if not skip_health_rotate:
-        cleanup_fallback_chain(active_raw_records, health_results)
     print(f"\n{'='*50}\n✅ 同步完成\n{'='*50}")
     output_records.sort(key=lambda item: item["priority"])
     current_in_pool = any(
@@ -1469,7 +1500,11 @@ def _sync_unlocked(skip_health_rotate=False):
                 '建议运行 scripts/switch_next.py 切换到下一个可用凭证',
                 file=sys.stderr,
             )
-    print("__RECORDS__" + json.dumps(output_records, ensure_ascii=False, separators=(",", ":")))
+    sync_fallback_providers(active_raw_records, health_results, healed_urls)
+    if not skip_health_rotate and "HERMES_POOL_FAILED_ROUTES" not in os.environ:
+        cleanup_fallback_chain(active_raw_records, health_results)
+    if os.environ.get("HERMES_POOL_HIDE_RECORDS") != "1":
+        print("__RECORDS__" + json.dumps(output_records, ensure_ascii=False, separators=(",", ":")))
 
 
 def sync(skip_health_rotate=False):
